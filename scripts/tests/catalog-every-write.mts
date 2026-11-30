@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { NextRequest } from 'next/server'
 import { nanoid } from 'nanoid'
 import { prisma } from '../../lib/prisma.ts'
+import { gatedTx } from './lib/gatedTx.mts'
 import { redis, k, scanKeys } from '../../lib/redis.ts'
 import type { WineMeta } from '../../lib/session.ts'
 
@@ -288,7 +289,7 @@ async function create() {
   // The mint and its review item in one transaction, at the chokepoint.
   let pid = ''
   try {
-    await prisma.$transaction(async (tx) => {
+    await gatedTx(prisma, async (tx) => {
       const p = await createProducer({ name: `${TAG} Tx Producer` }, H.id, tx)
       pid = p.id
       throw new Error('roll back')
@@ -296,7 +297,7 @@ async function create() {
   } catch {}
   check('(4h) a mint rolled back takes its review item with it', !!pid && (await reviewItems('producer', pid)) === 0
     && (await countOf(prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM producers WHERE id = ${pid}`)) === 0)
-  const imp = await prisma.$transaction(async (tx) => createProducer({ name: `${TAG} Import Producer` }, null, tx))
+  const imp = await gatedTx(prisma, async (tx) => createProducer({ name: `${TAG} Import Producer` }, null, tx))
   check('(4h) an import-like mint (no user) writes no review item', (await reviewItems('producer', imp.id)) === 0)
   void createProduct
 }
@@ -379,7 +380,7 @@ async function vintages() {
   // The year's OWN alcohol, set directly (the helper puts a typed abv on the wine).
   await prisma.$executeRaw`UPDATE wine_vintages SET abv = 13.5 WHERE id = ${e.vintageId}`
   await prisma.$executeRaw`UPDATE wine_products SET abv = NULL WHERE id = ${e.productId}`
-  const nv = await prisma.$transaction(async tx => (await import('../../lib/catalogWrite.ts')).createVintage(e.productId, null, null, null, tx))
+  const nv = await gatedTx(prisma, async tx => (await import('../../lib/catalogWrite.ts')).createVintage(e.productId, null, null, null, tx))
   const r = await globalSearch(as(U), `kind=vintages&productId=${e.productId}`)
   const years = ((r.json?.results as { id: string; year: number | null; abv: unknown }[] | undefined) ?? [])
   check('(6a) the global route lists the product\'s vintages, NV included, nothing else', r.status === 200 && years.length === 2
@@ -459,16 +460,74 @@ async function merges() {
   check('(8a) …the stored link is untouched (merges never rewrite)', (await rowOf(id))?.product_id === loser.productId)
   // A producer merged away: the product keeps its stored lead; the read names the survivor producer.
   const p2 = await mintEntry({ producer: `${TAG} Old Name Producer`, name: `${TAG} Producer Merge Wine`, colour: 'white' })
-  const ps = await prisma.$transaction(tx => createProducer({ name: `${TAG} New Name Producer` }, null, tx))
+  const ps = await gatedTx(prisma, tx => createProducer({ name: `${TAG} New Name Producer` }, null, tx))
   const id2 = nanoid()
   await postWine(s.code, as(H), { id: id2, ...pick(p2) })
   await prisma.$executeRaw`UPDATE producers SET status = 'linked', links_to = ${ps.id} WHERE id = ${p2.producerId}`
   const w2 = wiresOf(await winesGet(s.code, as(H))).find(x => x.id === id2)
   check('(8b) a producer merged away: the entry names the survivor producer', (w2?.entry as Record<string, unknown> | undefined)?.producer === `${TAG} New Name Producer`
     && (w2?.entry as Record<string, unknown> | undefined)?.producerId === ps.id, w2?.entry)
-  // A pick of a tombstone is refused (link to the survivor instead).
-  const r = await postWine(s.code, as(H), { id: nanoid(), ...pick(loser) })
-  check('(8c) picking a tombstone → the generic denial', r.status === 400 && r.json?.error === 'invalid catalog reference', [r.status, r.json])
+  // 🔒 Picks FOLLOW merges, strictly (contract v1 § 5.2, catalogue import plan
+  // § 7.4): a merged-away wine resolves to its survivor, which is stored.
+  const idc = nanoid()
+  const r = await postWine(s.code, as(H), { id: idc, ...pick(loser) })
+  check('(8c) picking a merged-away wine → accepted, the SURVIVOR stored', r.status === 200 && (await rowOf(idc))?.product_id === survivor.productId, [r.status, await rowOf(idc)])
+  const denied = async (label: string, body: Record<string, unknown>) => {
+    const x = await postWine(s.code, as(H), { id: nanoid(), ...body })
+    check(label, x.status === 400 && x.json?.error === 'invalid catalog reference', [x.status, x.json])
+  }
+  // An unrelated pair with the SAME year number: the year is not this wine's.
+  const ya = await mintEntry({ producer: `${TAG} Pair A Producer`, name: `${TAG} Pair A`, colour: 'red', year: 2019 })
+  const yb = await mintEntry({ producer: `${TAG} Pair B Producer`, name: `${TAG} Pair B`, colour: 'red', year: 2019 })
+  await denied('(8d) an unrelated pair with the same year number → the generic denial', { productId: yb.productId, vintageId: ya.vintageId })
+  // …still denied when A's year is (by hand) an alias of B's year: the PICKED year is checked too.
+  await prisma.$executeRaw`UPDATE wine_vintages SET status = 'linked', links_to = ${yb.vintageId} WHERE id = ${ya.vintageId}`
+  await denied('(8d) …and when A\'s year is an alias of B\'s year (a cross-wine year alias never validates the pair)', { productId: yb.productId, vintageId: ya.vintageId })
+  // A retired explicit year.
+  const yr = await mintEntry({ producer: `${TAG} Retired Year Producer`, name: `${TAG} Retired Year Wine`, colour: 'white', year: 2012 })
+  await prisma.$executeRaw`UPDATE wine_vintages SET status = 'rejected' WHERE id = ${yr.vintageId}`
+  await denied('(8e) a retired year → the generic denial', pick(yr))
+  // A year moved to another wine since the list was built (stale list).
+  const ym = await mintEntry({ producer: `${TAG} Moved From Producer`, name: `${TAG} Moved From`, colour: 'red', year: 2014 })
+  const yt = await mintEntry({ producer: `${TAG} Moved To Producer`, name: `${TAG} Moved To`, colour: 'red' })
+  await prisma.$executeRaw`UPDATE wine_vintages SET product_id = ${yt.productId} WHERE id = ${ym.vintageId}`
+  await denied('(8f) a year moved to another wine since the list was built → the generic denial', pick(ym))
+  // A valid merge of the wine AND the year together: both resolve, the survivor pair is stored.
+  const wl = await mintEntry({ producer: `${TAG} Merge L Producer`, name: `${TAG} Merge L`, colour: 'red', year: 2015 })
+  const ws = await mintEntry({ producer: `${TAG} Merge S Producer`, name: `${TAG} Merge S`, colour: 'red', year: 2015 })
+  await prisma.$executeRaw`UPDATE wine_products SET status = 'linked', links_to = ${ws.productId} WHERE id = ${wl.productId}`
+  await prisma.$executeRaw`UPDATE wine_vintages SET status = 'linked', links_to = ${ws.vintageId} WHERE id = ${wl.vintageId}`
+  const idg = nanoid()
+  const g = await postWine(s.code, as(H), { id: idg, ...pick(wl), abv: 12.5 })
+  const rowG = await rowOf(idg)
+  check('(8g) the wine and its year merged together: the pick stores the survivor pair', g.status === 200 && rowG?.product_id === ws.productId && rowG?.vintage_id === ws.vintageId, [g.status, rowG])
+  const report = await prisma.$queryRaw<{ entity_id: string }[]>`SELECT entity_id FROM catalog_review_items WHERE reason = 'user-abv' AND entity_id IN (${wl.vintageId}, ${ws.vintageId})`
+  check('(8g) …and its alcohol report lands on the EFFECTIVE year', report.length === 1 && report[0].entity_id === ws.vintageId, report)
+  // A wine alias whose survivor was retired since.
+  const al = await mintEntry({ producer: `${TAG} Alias Producer`, name: `${TAG} Alias Wine`, colour: 'red' })
+  const ar = await mintEntry({ producer: `${TAG} Alias Retired Producer`, name: `${TAG} Alias Retired`, colour: 'red' })
+  await prisma.$executeRaw`UPDATE wine_products SET status = 'linked', links_to = ${ar.productId} WHERE id = ${al.productId}`
+  await prisma.$executeRaw`UPDATE wine_products SET status = 'rejected' WHERE id = ${ar.productId}`
+  await denied('(8h) a wine alias whose survivor was retired since → the generic denial', { productId: al.productId })
+  // A wine whose lead producer resolves to a RETIRED producer.
+  const rl = await mintEntry({ producer: `${TAG} Lead Alias Producer`, name: `${TAG} Lead Alias Wine`, colour: 'white' })
+  const rp = await gatedTx(prisma, tx => createProducer({ name: `${TAG} Lead Survivor Retired` }, null, tx))
+  await prisma.$executeRaw`UPDATE producers SET status = 'linked', links_to = ${rp.id} WHERE id = ${rl.producerId}`
+  await prisma.$executeRaw`UPDATE producers SET status = 'rejected' WHERE id = ${rp.id}`
+  await denied('(8i) a wine whose lead producer resolves to a retired one → the generic denial', { productId: rl.productId })
+  // 🔒 "had a sip" re-reads its source under the gate: a product-and-year merge
+  // together → the copy is the survivor pair (the source's link, made linkable).
+  const A = await mkUser('Sip Author'); const B = await mkUser('Sip Sipper')
+  await prisma.follow.create({ data: { followerId: B.id, followingId: A.id } })
+  const sl = await mintEntry({ producer: `${TAG} Sip L Producer`, name: `${TAG} Sip L`, colour: 'red', year: 2016 })
+  const ss = await mintEntry({ producer: `${TAG} Sip S Producer`, name: `${TAG} Sip S`, colour: 'red', year: 2016 })
+  const src = await postCheckin(as(A), { occurrenceId: nanoid(), score: 4, ...pick(sl) })
+  await prisma.$executeRaw`UPDATE wine_products SET status = 'linked', links_to = ${ss.productId} WHERE id = ${sl.productId}`
+  await prisma.$executeRaw`UPDATE wine_vintages SET status = 'linked', links_to = ${ss.vintageId} WHERE id = ${sl.vintageId}`
+  const sipId = nanoid()
+  const sip = await postCheckin(as(B), { occurrenceId: sipId, score: 3, copyFromCheckinId: src.json?.id })
+  const rowSip = await rowOf(sipId)
+  check('(8j) "had a sip" of a source whose wine and year merged together: the copy is the survivor pair', sip.status === 201 && rowSip?.product_id === ss.productId && rowSip?.vintage_id === ss.vintageId, [sip.status, sip.json, rowSip])
 }
 
 // ── § 9 The snapshot follows a re-link; an unrelated edit keeps it ──────────
@@ -630,7 +689,7 @@ async function reviewFixes() {
   await enter(s.code, as(B), 'Provider Oracle')
   await setRole(s.code, as(H), `u:${B.id}`, 'provider')
   const e = await mintEntry({ producer: `${TAG} Oracle P`, name: `${TAG} Oracle W`, colour: 'red', year: 2018 })
-  const v2 = await prisma.$transaction(async tx => (await import('../../lib/catalogWrite.ts')).createVintage(e.productId, 2019, null, null, tx))
+  const v2 = await gatedTx(prisma, async tx => (await import('../../lib/catalogWrite.ts')).createVintage(e.productId, 2019, null, null, tx))
   const other = await mintEntry({ producer: `${TAG} Oracle Q`, name: `${TAG} Oracle X`, colour: 'white', year: 2020 })
   const id = nanoid()
   await postWine(s.code, as(H), { id, ...pick(e) })
@@ -679,7 +738,7 @@ async function reviewFixes() {
   const HB = await mkUser('Host BFE', { pro: true })
   const bs = await createSession(as(HB))
   const hidden = await mintEntry({ producer: `${TAG} BFE P`, name: `${TAG} BFE W`, colour: 'red', year: 2014 })
-  const hv2 = await prisma.$transaction(async tx => (await import('../../lib/catalogWrite.ts')).createVintage(hidden.productId, 2016, null, null, tx))
+  const hv2 = await gatedTx(prisma, async tx => (await import('../../lib/catalogWrite.ts')).createVintage(hidden.productId, 2016, null, null, tx))
   const decoy = await mintEntry({ producer: `${TAG} BFE Q`, name: `${TAG} BFE X`, colour: 'red', year: 2017 })
   const hid = nanoid()
   await postWine(bs.code, as(HB), { id: hid, ...pick(hidden) })
@@ -719,7 +778,7 @@ async function reviewFixes() {
     check('(14d) a retried add answers the acknowledgement even with the kill switch on (decided first)', again.status === 200 && again.json?.alreadyAdded === true, [again.status, again.json])
   } finally { delete process.env.CATALOG_PUBLIC_ENABLED }
   // (e) browsing a producer's wines (a short name is findable).
-  const shortP = await prisma.$transaction(tx => createProducer({ name: `${TAG} Browse P` }, null, tx))
+  const shortP = await gatedTx(prisma, tx => createProducer({ name: `${TAG} Browse P` }, null, tx))
   const zo = await mintEntry({ producer: '', producerId: shortP.id, name: 'Zo', colour: 'red' })
   await mintEntry({ producer: '', producerId: shortP.id, name: 'Alto Something', colour: 'white' })
   const br = await momentSearchGet(s.code, as(H), `kind=product&producerId=${shortP.id}&q=`)
@@ -770,7 +829,7 @@ async function mergesMore() {
   const H = await mkUser('Host Merge2')
   const s = await createSession(as(H))
   const e = await mintEntry({ producer: `${TAG} VM P`, name: `${TAG} VM W`, colour: 'red', year: 2010 })
-  const twin = await prisma.$transaction(async tx => (await import('../../lib/catalogWrite.ts')).createVintage(e.productId, 2011, null, null, tx))
+  const twin = await gatedTx(prisma, async tx => (await import('../../lib/catalogWrite.ts')).createVintage(e.productId, 2011, null, null, tx))
   const id = nanoid()
   await postWine(s.code, as(H), { id, ...pick(e) })
   await prisma.$executeRaw`UPDATE wine_vintages SET status = 'linked', links_to = ${twin.id} WHERE id = ${e.vintageId}`
@@ -838,7 +897,7 @@ async function codexFixes() {
     same.status === 400 && other.status === 400 && same.text === other.text && (await productsNamed(`${TAG} Hidden Mint W`)) === 1 && (await productsNamed(`${TAG} Other`)) === 0, [same.status, same.text, other.text])
   await settings(s.code, as(H), { blind: false })
   // (b) an identical retry of each create shape mints once.
-  const collab = await prisma.$transaction(tx => createProducer({ name: `${TAG} Collab P` }, null, tx))
+  const collab = await gatedTx(prisma, tx => createProducer({ name: `${TAG} Collab P` }, null, tx))
   for (const [label, create] of [
     ['vintage grapes', { producer: { name: `${TAG} VG P` }, product: { name: `${TAG} VG W`, colour: 'red', grapes: ['Merlot'] }, year: 2020, vintageGrapes: ['Syrah', 'Grenache'], abv: 14 }],
     ['a collaborator', { producer: { name: `${TAG} CO P` }, product: { name: `${TAG} CO W`, colour: 'white' }, collaboratorIds: [collab.id] }],
@@ -1093,10 +1152,372 @@ async function abvReports() {
     errs.every(x => x !== null) && fk === 'n' && !!errs[4]?.includes('catalog_review_items_open_abv_key') && !!errs[5]?.includes('catalog_review_items_reason_check'), { errs, fk })
 }
 
+// ── § 20 The catalogue gate (catalogue import PR 1, plan § 6.3) ──────────────
+// A delivery batch holds the gate EXCLUSIVELY; every gated app path holds it
+// shared. Held here by a SEPARATE client (its own pool), as a batch would be.
+const gateLock = await import('../../lib/catalogLock.ts')
+const { rehydrateSession } = await import('../../lib/sessionRehydrate.ts')
+const craveRoute = await import('../../app/api/feed-items/[id]/crave/route.ts')
+const removeRoute = await import('../../app/api/me/bookmarks/[id]/route.ts')
+const entriesRoute = await import('../../app/api/catalog/entries/route.ts')
+const accountRoute = await import('../../app/api/me/account/route.ts')
+const momentSaveRoute = await import('../../app/api/session/[code]/wines/[wineId]/bookmark/route.ts')
+const bansRoute = await import('../../app/api/session/[code]/bans/route.ts')
+const { withSessionMutation, ContractNeedsLease } = await import('../../lib/sessionMutation.ts')
+const { applyLink } = await import('../../lib/catalogLink.ts')
+const { createPrismaClient } = await import('../lib/prismaClient.mjs')
+const holder = createPrismaClient()
+const GC = gateLock.CATALOG_LOCK_CLASS
+type Held = { release: (work?: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<void>) => Promise<void> }
+async function holdGate(): Promise<Held> {
+  let go!: (w?: (tx: never) => Promise<void>) => void
+  const done = new Promise<((tx: never) => Promise<void>) | undefined>(r => { go = r })
+  let ready!: () => void
+  const isReady = new Promise<void>(r => { ready = r })
+  const p = holder.$transaction(async (tx: never) => {
+    await (tx as typeof prisma).$executeRaw`SELECT pg_advisory_xact_lock(${GC}::int, ${gateLock.CATALOG_GATE_KEY}::int)`
+    ready()
+    const work = await done
+    if (work) await work(tx)
+  }, { timeout: 60_000, maxWait: 10_000 })
+  await isReady
+  return { release: async (work) => { go(work as never); await p } }
+}
+const gateWaiters = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`
+  SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND classid = ${GC}::oid AND objid = ${gateLock.CATALOG_GATE_KEY}::oid AND objsubid = 2 AND NOT granted`)[0].n)
+const until = async (cond: () => Promise<boolean>, ms = 2500) => { const t = Date.now(); while (Date.now() - t < ms) { if (await cond()) return true; await new Promise(r => setTimeout(r, 25)) } return false }
+const timed = async <T,>(p: Promise<T>) => { const t = Date.now(); const v = await p; return { v, ms: Date.now() - t } }
+const busy503 = (r: Res) => r.status === 503 && !!r.headers.get('retry-after')
+
+async function catalogLock() {
+  section('§ 20 the catalogue gate: a delivery holds it exclusively, every gated app path waits at most 3 s, then succeeds or answers 503')
+  const H = await mkUser('Gate Host'), T = await mkUser('Gate Taster'), O = await mkUser('Gate Other')
+  const s = await createSession(as(H))
+  await enter(s.code, as(T), 'Taster')
+  const e = await mintEntry({ producer: `${TAG} Gate Producer`, name: `${TAG} Gate Wine`, colour: 'red', year: 2018 })
+  const e2 = await mintEntry({ producer: `${TAG} Gate Producer 2`, name: `${TAG} Gate Wine 2`, colour: 'white' })
+  const w1 = nanoid()
+  check('(20a) a free gate: a moment write takes it at once (no wait slot)', (await postWine(s.code, as(H), { id: w1, ...pick(e) })).status === 200 && JSON.stringify(gateLock.catalogGateWaits()) === '{"normal":0,"priority":0}')
+
+  // A held gate: the write WAITS, holding its Redis lease and NO session advisory lock; released → it lands.
+  let held = await holdGate()
+  const w2 = nanoid()
+  const pending = timed(postWine(s.code, as(H), { id: w2, ...pick(e2) }))
+  const waiting = await until(async () => (await gateWaiters()) === 1)
+  const sessionLockFree = (await holder.$queryRaw<{ ok: boolean }[]>`SELECT pg_try_advisory_lock(hashtext(${`session:${s.code}`})) AS ok`)[0].ok
+  if (sessionLockFree) await holder.$queryRaw`SELECT pg_advisory_unlock(hashtext(${`session:${s.code}`}))`
+  const leaseHeld = (await redis.exists(`lock:session:${s.code}`)) === 1
+  await new Promise(r => setTimeout(r, 400))
+  await held.release()
+  const landed = await pending
+  check('(20b) a held gate: the moment write waits (one waiter), holding its Redis lease and NO session advisory lock (the gate comes first)', waiting && sessionLockFree && leaseHeld, { waiting, sessionLockFree, leaseHeld })
+  check('(20b) …released within the bound: the write lands', landed.v.status === 200 && !!(await rowOf(w2)) && landed.ms < 3000, [landed.v.status, landed.ms])
+
+  // Past the bound: 503 + Retry-After, nothing written, the lease and the slot released.
+  held = await holdGate()
+  const w3 = nanoid()
+  const late = await timed(postWine(s.code, as(H), { id: w3, ...pick(e2) }))
+  const leaseAfter = await redis.exists(`lock:session:${s.code}`)
+  await held.release()
+  check('(20c) a gate held past 3 s: 503 + Retry-After after the bound, nothing written, the Redis lease released, the slot freed',
+    busy503(late.v) && late.ms >= 2900 && late.ms < 4500 && !(await rowOf(w3)) && leaseAfter === 0 && JSON.stringify(gateLock.catalogGateWaits()) === '{"normal":0,"priority":0}', [late.v.status, late.ms, leaseAfter])
+  check('(20c) …and the same write then succeeds (retryable)', (await postWine(s.code, as(H), { id: w3, ...pick(e2) })).status === 200)
+
+  // The wait slots: ONE for ordinary writes, ONE reserved for rating saves.
+  await resetLimits()
+  held = await holdGate()
+  const users = [await mkUser('Gate C1'), await mkUser('Gate C2'), await mkUser('Gate C3')]
+  const posts = users.map(u => timed(postCheckin(as(u), { occurrenceId: nanoid(), ...pick(e) })))
+  const oneWaits = await until(async () => (await gateWaiters()) === 1)
+  const r1 = rate(s.code, as(T), w1, { score: 3 })
+  const ratingWaits = await until(async () => (await gateWaiters()) === 2)
+  await new Promise(r => setTimeout(r, 200))
+  const extra = await timed(postCheckin(as(O), { occurrenceId: nanoid(), ...pick(e) }))
+  await held.release()
+  const settled = await Promise.all(posts)
+  const statuses = settled.map(x => x.v.status).sort()
+  const quick = settled.filter(x => x.v.status === 503).every(x => x.ms < 1500)
+  const rr = await r1
+  check('(20d) slots: of three concurrent check-ins one waits, two answer 503 at once (no free ordinary slot)', oneWaits && JSON.stringify(statuses) === '[201,503,503]' && quick, { statuses, ms: settled.map(x => x.ms) })
+  check('(20d) …a rating save still takes the RESERVED slot and lands after the release', ratingWaits && rr.status === 200, [ratingWaits, rr.status, rr.json])
+  check('(20d) …with both slots taken, another write answers 503 at once', busy503(extra.v) && extra.ms < 1500, [extra.v.status, extra.ms])
+
+  // A NULL-revision rating save (it reconciles): the reserved slot, then reconciled.
+  await prisma.$executeRaw`UPDATE sessions SET lineup_revision = NULL WHERE code = ${s.code} AND deleted_at IS NULL`
+  held = await holdGate()
+  const r2 = rate(s.code, as(T), w2, { score: 4 })
+  const r2waits = await until(async () => (await gateWaiters()) === 1)
+  await held.release()
+  const r2res = await r2
+  check('(20e) a rating save on a NULL revision waits for the gate, then reconciles and lands', r2waits && r2res.status === 200 && (await liveRow(s.code))?.lineup_revision === 1, [r2res.status, await liveRow(s.code)])
+
+  // Cold and forced rehydration: busy → restoring (503), never a 404; released → live.
+  await redis.del(k.meta(s.code))
+  held = await holdGate()
+  const cold = await timed(state(s.code, as(H)))
+  await held.release()
+  check('(20f) a cold moment under a held gate: 503 restoring after the bound (never a 404)', busy503(cold.v) && cold.ms < 4500, [cold.v.status, cold.ms])
+  check('(20f) …released: the next read rebuilds and answers', (await state(s.code, as(H))).status === 200)
+  held = await holdGate()
+  const forced = await rehydrateSession(s.code, { force: true })
+  await held.release()
+  const forced2 = await rehydrateSession(s.code, { force: true })
+  check('(20g) a forced rebuild under a held gate: busy (restoring); released: applied', forced.outcome === 'busy' && forced2.outcome === 'applied', [forced.outcome, forced2.outcome])
+
+  // A stale line-up: the refresh is busy, the read serves the RECORD's line-up directly (never the stale cache).
+  await prisma.$executeRaw`UPDATE sessions SET lineup_revision = lineup_revision + 1 WHERE code = ${s.code} AND deleted_at IS NULL`
+  held = await holdGate()
+  const stale = await timed(winesGet(s.code, as(H)))
+  await held.release()
+  const staleIds = wiresOf(stale.v).map(w => w.id).sort()
+  check('(20h) a stale line-up under a held gate: the refresh gives up, the record\'s line-up is served (200)', stale.v.status === 200 && JSON.stringify(staleIds) === JSON.stringify([w1, w2, w3].sort()), [stale.v.status, staleIds, stale.ms])
+
+  // Saves and removal.
+  const saveW = await call(momentSaveRoute.POST, 'POST', `/api/session/${s.code}/wines/${w1}/bookmark`, as(T), {}, { code: s.code, wineId: w1 })
+  const key = (await prisma.$queryRaw<{ id: number }[]>`SELECT id FROM bookmarks WHERE user_id = ${T.id} ORDER BY id DESC LIMIT 1`)[0]?.id
+  held = await holdGate()
+  const rm = await call(removeRoute.DELETE, 'DELETE', `/api/me/bookmarks/${key}`, as(T), undefined, { id: String(key) })
+  await held.release()
+  const rm2 = await call(removeRoute.DELETE, 'DELETE', `/api/me/bookmarks/${key}`, as(T), undefined, { id: String(key) })
+  check('(20i) removal from Saved under a held gate: 503 + Retry-After; released: removed', saveW.status === 200 && busy503(rm) && rm2.status === 200, [saveW.status, rm.status, rm2.status])
+
+  // Every standalone route: 503 + Retry-After under a held gate, nothing written; then it succeeds.
+  await resetLimits()
+  const A = await mkUser('Gate Author'), B = await mkUser('Gate Follower')
+  await prisma.follow.create({ data: { followerId: B.id, followingId: A.id } })
+  const ci = await postCheckin(as(A), { occurrenceId: nanoid(), ...pick(e) })
+  const ciId = Number(ci.json?.id)
+  const routes: [string, () => Promise<Res>, (r: Res) => boolean][] = [
+    ['check-in POST', () => postCheckin(as(A), { occurrenceId: nanoid(), ...pick(e2) }), r => r.status === 201],
+    ['check-in PATCH (re-link)', () => patchCheckin(as(A), ciId, { ...pick(e2) }), r => r.status === 200],
+    ['crave POST', () => call(craveRoute.POST, 'POST', `/api/feed-items/${ciId}/crave`, as(B), {}, { id: String(ciId) }), r => r.status === 200],
+    ['crave DELETE', () => call(craveRoute.DELETE, 'DELETE', `/api/feed-items/${ciId}/crave`, as(B), {}, { id: String(ciId) }), r => r.status === 200],
+    ['catalogue entries POST (a mint on its own transaction)', () => call(entriesRoute.POST, 'POST', '/api/catalog/entries', as(A), { producer: { name: `${TAG} Gate Mint P` }, product: { name: `${TAG} Gate Mint W`, colour: 'red' } }), r => r.status === 200],
+    ['check-in DELETE', () => call(checkinRoute.DELETE, 'DELETE', `/api/checkins/${ciId}`, as(A), undefined, { id: String(ciId) }), r => r.status === 200],
+  ]
+  for (const [label, run, okAfter] of routes) {
+    held = await holdGate()
+    const r = await timed(run())
+    await held.release()
+    const after = await run()
+    check(`(20j) ${label}: 503 + Retry-After under a held gate (after its ~3 s wait), then it succeeds`, busy503(r.v) && r.ms < 4500 && okAfter(after), [r.v.status, r.ms, after.status, after.json])
+  }
+
+  // Account deletion: retryable under a held gate (its leases released), then it completes.
+  const D = await mkUser('Gate Deleted')
+  const dSeq = userSeq // its password is pw-<TAG>-<seq> (mkUser)
+  const sd = await createSession(as(D))
+  await enter(sd.code, as(T), 'Taster')
+  const del = (body: Record<string, unknown>) => call(accountRoute.DELETE, 'DELETE', '/api/me/account', as(D), body)
+  held = await holdGate()
+  const dl = await del({ password: `pw-${TAG}-${dSeq}` })
+  const dLease = await redis.exists(`lock:session:${sd.code}`)
+  await held.release()
+  check('(20k) account deletion under a held gate: retryable 503, nothing deleted, its moment lease released', dl.status === 503 && !!(await prisma.user.findUnique({ where: { id: D.id } })) && dLease === 0, [dl.status, dl.json, dLease])
+  // …and with the gate held, a deletion holding its moment's lease AND a rating save in that moment both wait; released, neither deadlocks.
+  // (A fresh account: the refused attempt above signed D's sessions out, by design.)
+  const D2 = await mkUser('Gate Deleted 2')
+  const d2Seq = userSeq
+  const sd2 = await createSession(as(D2)), sd3 = await createSession(as(D2))
+  await enter(sd2.code, as(T), 'Taster')
+  const wd = nanoid()
+  await postWine(sd2.code, as(D2), { id: wd, ...pick(e) })
+  held = await holdGate()
+  const dPending = timed(call(accountRoute.DELETE, 'DELETE', '/api/me/account', as(D2), { password: `pw-${TAG}-${d2Seq}` }))
+  const dWaits = await until(async () => (await gateWaiters()) === 1)
+  const leasesHeld = (await redis.exists([`lock:session:${sd2.code}`, `lock:session:${sd3.code}`])) === 2
+  const tPending = timed(rate(sd2.code, as(T), wd, { score: 5 }))
+  const bothWait = await until(async () => (await gateWaiters()) === 2)
+  await held.release()
+  const [dRes, tRes] = await Promise.all([dPending, tPending])
+  const leasesAfter = await redis.exists([`lock:session:${sd2.code}`, `lock:session:${sd3.code}`])
+  check('(20l) a deletion holding BOTH its wipe candidates\' leases and a rating save in one of those moments both wait under the gate', dWaits && leasesHeld && bothWait, [dWaits, leasesHeld, bothWait])
+  check('(20l) …released: the deletion completes, both leases clear, the rating save answers (saved, or gone with the moment), no deadlock',
+    dRes.v.status === 200 && leasesAfter === 0 && [200, 404].includes(tRes.v.status), [dRes.v.status, dRes.v.json, leasesAfter, tRes.v.status, tRes.v.json])
+
+  // More concurrent requests than pool slots: at most two hold a connection waiting; an unrelated read still answers.
+  // (More requests than this process's pool: lib/prisma.ts sizes it from DATABASE_CONNECTION_LIMIT, prod 6.)
+  await resetLimits()
+  held = await holdGate()
+  const answered: Res[] = []
+  const crowd = Array.from({ length: 16 }, () => postCheckin(as(O), { occurrenceId: nanoid(), ...pick(e) }).then(r => { answered.push(r); return r }))
+  const refusedWhileHeld = await until(async () => answered.length >= 15, 5000)
+  const waitersWhileHeld = await gateWaiters()
+  const read = await timed(winesGet(s.code, as(H)))
+  const refusals = answered.filter(busy503).length
+  await held.release()
+  const crowdRes = await Promise.all(crowd)
+  check('(20m) 16 concurrent writes under a held gate: 15 answer 503 while it is held, ONE waits (its slot) and lands after the release',
+    refusedWhileHeld && refusals === 15 && waitersWhileHeld === 1 && crowdRes.filter(r => r.status === 201).length === 1, [refusedWhileHeld, refusals, waitersWhileHeld, crowdRes.map(r => r.status)])
+  check('(20m) …an unrelated read answers promptly while the gate is held (no pool starvation)', read.v.status === 200 && read.ms < 1500, [read.v.status, read.ms])
+
+  // Back-to-back batches: a waiter queued during batch 1 gets in before batch 2's exclusive request.
+  held = await holdGate()
+  const queued = timed(postWine(s.code, as(H), { id: nanoid(), ...pick(e) }))
+  const writerQueued = await until(async () => (await gateWaiters()) === 1)
+  const second = holdGate()
+  const bothQueued = await until(async () => (await gateWaiters()) === 2)
+  await held.release()
+  try {
+    const q = await queued
+    check('(20n) back-to-back batches: a writer queued in the first lands ahead of the second batch, queued after it',
+      writerQueued && bothQueued && q.v.status === 200, [writerQueued, bothQueued, q.v.status, q.ms])
+  } finally { await (await second).release() }
+
+  // Session DELETE and a ban's wipe (saves included): the catalogue's 503 (not the ban route's own 409), nothing changed; released, done.
+  await resetLimits()
+  const sx = await createSession(as(H))
+  held = await holdGate()
+  const sdel = await call(codeRoute.DELETE, 'DELETE', `/api/session/${sx.code}`, as(H), undefined, { code: sx.code })
+  const sxLive = !!(await liveRow(sx.code))
+  await held.release()
+  const sdel2 = await call(codeRoute.DELETE, 'DELETE', `/api/session/${sx.code}`, as(H), undefined, { code: sx.code })
+  check('(20s) session DELETE under a held gate: 503 + Retry-After, the moment untouched; released: deleted', busy503(sdel) && sxLive && sdel2.status === 200 && !(await liveRow(sx.code)), [sdel.status, sxLive, sdel2.status])
+  const sb = await createSession(as(H))
+  const V = await mkUser('Gate Banned')
+  await enter(sb.code, as(V), 'Banned')
+  const wb = nanoid()
+  await postWine(sb.code, as(H), { id: wb, ...pick(e) })
+  await call(momentSaveRoute.POST, 'POST', `/api/session/${sb.code}/wines/${wb}/bookmark`, as(V), {}, { code: sb.code, wineId: wb })
+  const savesOf = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM bookmarks WHERE user_id = ${V.id}`)[0].n)
+  const savedBefore = await savesOf()
+  held = await holdGate()
+  const bn = await call(bansRoute.POST, 'POST', `/api/session/${sb.code}/bans`, as(H), { identityId: `u:${V.id}`, mode: 'ban' }, { code: sb.code })
+  const savedHeld = await savesOf()
+  await held.release()
+  const bn2 = await call(bansRoute.POST, 'POST', `/api/session/${sb.code}/bans`, as(H), { identityId: `u:${V.id}`, mode: 'ban' }, { code: sb.code })
+  check('(20t) a ban (the wipe, a save included) under a held gate: the catalogue\'s 503 + Retry-After, the save kept; released: the ban lands',
+    savedBefore === 1 && busy503(bn) && savedHeld === 1 && bn2.status === 200, [savedBefore, bn.status, bn.json, savedHeld, bn2.status, bn2.json])
+
+  // A lease-upgrade retry takes the gate again: the second attempt waits for it.
+  let attempt = 0
+  let retryHeld: Held | null = null
+  mutationHooks.at = async (point, _code, label) => { if (point === 'beforeLock' && label === 'gate-retry' && ++attempt === 2) retryHeld = await holdGate() }
+  const retryRun = withSessionMutation(s.code, { label: 'gate-retry', redisLock: false, readMeta: false }, async (_tx, ctx) => {
+    if (!ctx.fence) throw new ContractNeedsLease(s.code)
+    return 'ok'
+  })
+  const retryWaits = await until(async () => retryHeld !== null && (await gateWaiters()) === 1)
+  if (retryHeld) await (retryHeld as Held).release()
+  const retriedOut = await retryRun.catch(err => String(err))
+  noHooks()
+  check('(20u) a lease-upgrade retry (ContractNeedsLease → with the lock) takes the gate again on its second attempt', attempt === 2 && retryWaits && retriedOut === 'ok', [attempt, retryWaits, retriedOut])
+
+  // A wait restores the transaction's own lock_timeout afterwards.
+  held = await holdGate()
+  const lt = prisma.$transaction(async tx => {
+    await tx.$executeRaw`SET LOCAL lock_timeout = '7s'`
+    await gateLock.takeCatalogGate(tx)
+    return (await tx.$queryRaw<{ v: string }[]>`SELECT current_setting('lock_timeout') AS v`)[0].v
+  }, { timeout: 15_000 })
+  const ltWaits = await until(async () => (await gateWaiters()) === 1)
+  await held.release()
+  const ltAfter = await lt
+  check('(20v) after a wait the transaction\'s own lock_timeout is back (7s)', ltWaits && ltAfter === '7s', [ltWaits, ltAfter])
+
+  // "had a sip" decides from the source's CURRENT pair, read under the gate: a source re-linked
+  // while the copy waited (a delivery holding the gate) → the copy takes the NEW wine.
+  await resetLimits()
+  const srcE = await mintEntry({ producer: `${TAG} Sip Src Producer`, name: `${TAG} Sip Src`, colour: 'red', year: 2017 })
+  const newE = await mintEntry({ producer: `${TAG} Sip New Producer`, name: `${TAG} Sip New`, colour: 'white', year: 2020 })
+  const srcCi = await postCheckin(as(A), { occurrenceId: nanoid(), ...pick(srcE) })
+  const srcWine = (await prisma.$queryRaw<{ wine_id: string }[]>`SELECT r.wine_id FROM ratings r JOIN feed_items f ON f.rating_id = r.id WHERE f.id = ${Number(srcCi.json?.id)}`)[0].wine_id
+  held = await holdGate()
+  const sipId = nanoid()
+  const sipping = timed(postCheckin(as(B), { occurrenceId: sipId, copyFromCheckinId: srcCi.json?.id }))
+  const sipWaits = await until(async () => (await gateWaiters()) === 1)
+  await held.release(async tx => { await (tx as unknown as typeof prisma).$executeRaw`UPDATE wines SET product_id = ${newE.productId}, vintage_id = ${newE.vintageId} WHERE id = ${srcWine}` })
+  const sipped = await sipping
+  const sipRow = await rowOf(sipId)
+  check('(20q) "had a sip" whose source is re-linked while it waits for the gate: the copy takes the source\'s CURRENT wine',
+    sipWaits && sipped.v.status === 201 && sipRow?.product_id === newE.productId && sipRow?.vintage_id === newE.vintageId, [sipWaits, sipped.v.status, sipRow])
+  // The post HIDDEN while the copy waits (and its link changed meanwhile): the copy refusal, nothing written.
+  const hidE = await mintEntry({ producer: `${TAG} Sip Hidden Producer`, name: `${TAG} Sip Hidden`, colour: 'white' })
+  const hidCi = await postCheckin(as(A), { occurrenceId: nanoid(), ...pick(srcE) })
+  const hidWine = (await prisma.$queryRaw<{ wine_id: string }[]>`SELECT r.wine_id FROM ratings r JOIN feed_items f ON f.rating_id = r.id WHERE f.id = ${Number(hidCi.json?.id)}`)[0].wine_id
+  held = await holdGate()
+  const hidSip = nanoid()
+  const hidPending = timed(postCheckin(as(B), { occurrenceId: hidSip, copyFromCheckinId: hidCi.json?.id }))
+  const hidWaits = await until(async () => (await gateWaiters()) === 1)
+  await held.release(async tx => {
+    const t = tx as unknown as typeof prisma
+    await t.$executeRaw`UPDATE feed_items SET hidden_from_feed = true WHERE id = ${Number(hidCi.json?.id)}`
+    await t.$executeRaw`UPDATE wines SET product_id = ${hidE.productId}, vintage_id = NULL WHERE id = ${hidWine}`
+  })
+  const hidRes = await hidPending
+  check('(20x) "had a sip" whose post is hidden (and re-linked) while it waits: the copy refusal (400), no bottle written',
+    hidWaits && hidRes.v.status === 400 && hidRes.v.json?.error === 'This check-in cannot be copied right now.' && !(await rowOf(hidSip)), [hidWaits, hidRes.v.status, hidRes.v.json])
+
+  // A mutation whose cache goes cold under it: the recovery rebuild meets the held gate → ONE wait, then 503.
+  held = await holdGate()
+  mutationHooks.at = async (point, code, label) => { if (point === 'beforeLock' && label === 'wine-add' && code === s.code) await redis.del(k.meta(s.code)) }
+  const coldW = await timed(postWine(s.code, as(H), { id: nanoid(), ...pick(e) }))
+  noHooks()
+  await held.release()
+  check('(20y) a write whose cache goes cold under a held gate: one gate wait, then 503 + Retry-After (not two waits)', busy503(coldW.v) && coldW.ms < 4500, [coldW.v.status, coldW.ms])
+  await state(s.code, as(H))
+
+  // A source the strict pick refuses (its lead resolves to a retired producer): link-required, and the retry with a body link lands.
+  const lp = await gatedTx(prisma, tx => createProducer({ name: `${TAG} Sip Retired Lead` }, null, tx))
+  await prisma.$executeRaw`UPDATE producers SET status = 'linked', links_to = ${lp.id} WHERE id = ${newE.producerId}`
+  await prisma.$executeRaw`UPDATE producers SET status = 'rejected' WHERE id = ${lp.id}`
+  const bare = await postCheckin(as(B), { occurrenceId: nanoid(), copyFromCheckinId: srcCi.json?.id })
+  const retryId = nanoid()
+  const retried = await postCheckin(as(B), { occurrenceId: retryId, copyFromCheckinId: srcCi.json?.id, ...pick(e) })
+  check('(20r) "had a sip" of a source the strict pick refuses: link-required (the picker), then the retry with a link lands on it (no loop)',
+    bare.status === 400 && bare.json?.code === 'link-required' && retried.status === 201 && (await rowOf(retryId))?.product_id === e.productId, [bare.status, bare.json, retried.status, retried.json])
+
+  // The reverse: a source NOT linkable (its wine retired) that becomes linkable while the copy waits, a body
+  // link beside it: the source wins (decided in the transaction).
+  await resetLimits()
+  const revE = await mintEntry({ producer: `${TAG} Sip Rev Producer`, name: `${TAG} Sip Rev`, colour: 'rose' })
+  const revCi = await postCheckin(as(A), { occurrenceId: nanoid(), ...pick(revE) })
+  await prisma.$executeRaw`UPDATE wine_products SET status = 'rejected' WHERE id = ${revE.productId}`
+  held = await holdGate()
+  const revId = nanoid()
+  const revPending = timed(postCheckin(as(B), { occurrenceId: revId, copyFromCheckinId: revCi.json?.id, ...pick(e2) }))
+  const revWaits = await until(async () => (await gateWaiters()) === 1)
+  await held.release(async tx => { await (tx as unknown as typeof prisma).$executeRaw`UPDATE wine_products SET status = 'confirmed' WHERE id = ${revE.productId}` })
+  const revRes = await revPending
+  check('(20w) "had a sip" of a source that becomes linkable while the copy waits: the SOURCE\'s wine, not the body\'s fallback',
+    revWaits && revRes.v.status === 201 && (await rowOf(revId))?.product_id === revE.productId, [revWaits, revRes.v.status, await rowOf(revId)])
+  // A valid source wins over an invalid fallback (a refused body link is never answered while the source links).
+  const winId = nanoid()
+  const win = await postCheckin(as(B), { occurrenceId: winId, copyFromCheckinId: revCi.json?.id, productId: null })
+  check('(20w) …a valid source wins over an invalid fallback in the body', win.status === 201 && (await rowOf(winId))?.product_id === revE.productId, [win.status, win.json])
+
+  // Chokepoint assertions: a writer without the gate fails loudly.
+  let unguarded = ''
+  await prisma.$transaction(async tx => { await applyLink(tx, { kind: 'pick', productId: e.productId, vintageId: null, abv: null }, H.id) }).catch(err => { unguarded = String((err as Error).message) })
+  check('(20o) a chokepoint (applyLink) called without the gate throws', unguarded.includes('catalogue gate is not held'), unguarded)
+
+  // The origin of a catalogue change (the feed's origin): app/user; staff wins over user; import is kept.
+  const origin = async (steps: ((tx: never) => Promise<unknown>)[]) => prisma.$transaction(async (tx) => {
+    for (const st of steps) await st(tx as never)
+    return (await tx.$queryRaw<{ o: string | null }[]>`SELECT current_setting('verre.catalog_origin', true) AS o`)[0].o
+  })
+  const mo = gateLock.markOrigin as (tx: never, a?: 'user' | 'staff') => Promise<void>
+  const o1 = await origin([tx => mo(tx)])
+  const o2 = await origin([tx => mo(tx), tx => mo(tx, 'staff'), tx => mo(tx)])
+  const o3 = await origin([tx => (tx as typeof prisma).$executeRaw`SELECT set_config('verre.catalog_origin', '{"kind":"import","session":"s1","batch":1}', true)`, tx => mo(tx, 'staff'), tx => mo(tx)])
+  const o4 = await origin([])
+  const o5 = await origin([tx => (tx as typeof prisma).$executeRaw`SELECT set_config('verre.catalog_origin', '{"kind":"app","actor":"staff"}', true)`, tx => mo(tx)])
+  const o6 = await origin([tx => (tx as typeof prisma).$executeRaw`SAVEPOINT sp`, tx => mo(tx), tx => (tx as typeof prisma).$executeRaw`ROLLBACK TO SAVEPOINT sp`, tx => mo(tx)])
+  check('(20p) markOrigin: {"kind":"app","actor":"user"}; staff wins over user (in any order, a staff origin set directly too); an import origin is kept; unset otherwise; a mark undone by a savepoint rollback is made again',
+    o1 === '{"kind":"app","actor":"user"}' && o2 === '{"kind":"app","actor":"staff"}' && o3 === '{"kind":"import","session":"s1","batch":1}' && (o4 === null || o4 === '')
+    && o5 === '{"kind":"app","actor":"staff"}' && o6 === '{"kind":"app","actor":"user"}', { o1, o2, o3, o4, o5, o6 })
+  const mintOrigin = await gatedTx(prisma, async tx => {
+    await createProducer({ name: `${TAG} Origin Mint` }, H.id, tx)
+    return (await tx.$queryRaw<{ o: string | null }[]>`SELECT current_setting('verre.catalog_origin', true) AS o`)[0].o
+  })
+  check('(20p) …a user\'s mint marks its transaction app/user', mintOrigin === '{"kind":"app","actor":"user"}', mintOrigin)
+  await holder.$disconnect()
+}
+
 const SECTIONS: [string, () => Promise<void>][] = [
   ['gate', gate], ['link', linkRequired], ['wire', wire], ['create', create], ['guests', guests], ['vintages', vintages],
   ['blind', blind], ['merges', merges], ['relink', relink], ['interleaved', interleaved], ['checkins', checkins],
-  ['badges', badges], ['core', coreRules], ['fixes', reviewFixes], ['merges2', mergesMore], ['codex', codexFixes], ['codex2', codexFixes2], ['codex4', codexFixes4], ['abv', abvReports],
+  ['badges', badges], ['core', coreRules], ['fixes', reviewFixes], ['merges2', mergesMore], ['codex', codexFixes], ['codex2', codexFixes2], ['codex4', codexFixes4], ['abv', abvReports], ['catalogLock', catalogLock],
 ]
 try {
   for (const [name, fn] of SECTIONS) {

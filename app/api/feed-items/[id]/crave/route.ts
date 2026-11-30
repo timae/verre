@@ -8,6 +8,7 @@ import { viewerCanSeePost } from '@/lib/profileVisibility'
 import { outsideViewSql } from '@/lib/outsideView'
 import { saveBottle, unsaveBottle, NOT_IN_CATALOGUE, SAVE_LIMIT } from '@/lib/cravings'
 import { checkRate, formatWait } from '@/lib/rateLimit'
+import { takeCatalogGate, CatalogGateBusy, catalogGateBusy } from '@/lib/catalogLock'
 
 type Ctx = { params: Promise<{ id: string }> }
 const NO_STORE = { 'Cache-Control': 'private, no-store' }
@@ -68,6 +69,8 @@ async function run(req: NextRequest, { params }: Ctx, on: boolean): Promise<Next
   if (!rl.allowed) return NextResponse.json({ error: `Too many saves. Try again in ${formatWait(rl.retryAfter)}.` }, { status: 429, headers: NO_STORE })
   try {
     const out = await prisma.$transaction(async (tx) => {
+      // The catalogue gate before everything (lib/catalogLock.ts).
+      await takeCatalogGate(tx)
       // 🔒 Lock order (review r2, r3): the moment's row FIRST, as every session
       // contract takes it (row, then bottle, then the saver's craving lock); a
       // key share on the bottle before it deadlocks against the host's edit,
@@ -82,10 +85,11 @@ async function run(req: NextRequest, { params }: Ctx, on: boolean): Promise<Next
       if (!f || f.hidden !== false) return 'gone' as const
       const isHidden = f.redacted !== false
       return on ? saveBottle(tx, userId, wineId, isHidden, itemId) : unsaveBottle(tx, userId, wineId, isHidden)
-    })
+    }, { timeout: 10_000 })
     if (out === 'gone') return NextResponse.json({ error: 'not found' }, { status: 404, headers: NO_STORE })
     if (out === 'not-in-catalogue') return NextResponse.json({ error: NOT_IN_CATALOGUE }, { status: 409, headers: NO_STORE })
   } catch (err) {
+    if (err instanceof CatalogGateBusy) return catalogGateBusy()
     // Belt: the bottle row is held FOR KEY SHARE for the transaction, so a
     // concurrent delete waits; should a key error still surface, it is a 404.
     if ((err as { code?: string })?.code === 'P2003') return NextResponse.json({ error: 'not found' }, { status: 404, headers: NO_STORE })

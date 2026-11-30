@@ -40,6 +40,7 @@
 
 import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
+import { takeCatalogGate, assertCatalogGate } from '@/lib/catalogLock'
 import { cravingSessionIdSql, hiddenSql, redactedSql, type Viewer } from '@/lib/outsideView'
 import {
   effectiveProductSql, effectiveVintageSql, entryKey, linkableLink, loadEntries, productAliasesSql, snapshotFromEntry, tombstoneMapSql,
@@ -264,6 +265,7 @@ export type SaveOutcome = 'saved' | 'unsaved' | 'not-in-catalogue' | 'gone'
 // surface the save came from (decided by the caller, under its locks, BEFORE
 // any other refusal). `itemId` = the post it came from (none in the moment).
 export async function saveBottle(tx: Tx, userId: number, wineId: string, hidden: boolean, itemId: number | null = null): Promise<SaveOutcome> {
+  assertCatalogGate(tx, 'saveBottle')
   await lockCravings(tx, [userId])
   const b = await bottleOf(tx, wineId)
   if (!b) return 'gone'
@@ -293,6 +295,7 @@ export async function saveBottle(tx: Tx, userId: number, wineId: string, hidden:
 // as the button shows it (every shown row of it, and this bottle's own save);
 // an unlinked bottle: its legacy craving.
 export async function unsaveBottle(tx: Tx, userId: number, wineId: string, hidden: boolean): Promise<SaveOutcome> {
+  assertCatalogGate(tx, 'unsaveBottle')
   await lockCravings(tx, [userId])
   await tx.$executeRaw`DELETE FROM blind_saves WHERE user_id = ${userId} AND wine_id = ${wineId}`
   if (hidden) return 'unsaved'
@@ -327,8 +330,10 @@ export function parseCravingKey(raw: string | undefined | null): CravingKey | nu
 // it the rest of that wine as the list shows it (a real craving and the blind
 // saves that count as one), so the wine leaves the list. A hidden one is not on
 // any list: the same 404 as a missing key.
+// Throws CatalogGateBusy (the route's 503) while a delivery holds the gate.
 export async function removeCraving(userId: number, key: CravingKey): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
+    await takeCatalogGate(tx)
     await lockCravings(tx, [userId])
     const row = key.kind === 'c'
       ? (await tx.$queryRaw<{ product_id: string | null; vintage_id: string | null }[]>`
@@ -341,7 +346,7 @@ export async function removeCraving(userId: number, key: CravingKey): Promise<bo
     if (!row.product_id) { await tx.$executeRaw`DELETE FROM bookmarks WHERE id = ${key.id}`; return true }
     await dropShown(tx, await allShownOfWine(tx, userId, { productId: row.product_id, vintageId: row.vintage_id }))
     return true
-  })
+  }, { timeout: 10_000 })
 }
 
 async function ownersOf(tx: Tx, wineId: string): Promise<number[]> {
@@ -356,6 +361,7 @@ async function ownersOf(tx: Tx, wineId: string): Promise<number[]> {
 // cravings visible to their owner lose the bottle and KEEP their moment (R1);
 // the rest go with the row (the keys' CASCADE, as an old instance's DELETE).
 export async function beforeBottleDelete(tx: Tx, wineId: string): Promise<void> {
+  assertCatalogGate(tx, 'beforeBottleDelete')
   const owners = await ownersOf(tx, wineId)
   if (!owners.length) return
   await lockCravings(tx, owners)
@@ -392,6 +398,7 @@ export async function beforeBottleDelete(tx: Tx, wineId: string): Promise<void> 
 // moment is not among them answers false and writes nothing (the caller
 // refuses: a save made after its plan).
 export async function maturedSavesToCravings(tx: Tx, wineIds: string[], moments: number[]): Promise<boolean> {
+  assertCatalogGate(tx, 'maturedSavesToCravings')
   if (!wineIds.length) return true
   const matured = await tx.$queryRaw<{ id: number; user_id: number; wine_id: string; saved_at: Date; item_id: number | null; sid: number | null; live: boolean | null; from_post: boolean; product_id: string; vintage_id: string | null }[]>`
     SELECT bs.id, bs.user_id, bs.wine_id, bs.saved_at, bs.item_id, s.id AS sid, s.deleted_at IS NULL AS live, bs.from_post, w.product_id, w.vintage_id
@@ -425,6 +432,7 @@ export async function maturedSavesToCravings(tx: Tx, wineIds: string[], moments:
 // the new wine keeps the visible row, else the earlier saved_at. (A blind save
 // reads its bottle's wine live: it follows on its own.)
 export async function afterRelink(tx: Tx, wineId: string): Promise<void> {
+  assertCatalogGate(tx, 'afterRelink')
   const owners = (await tx.$queryRaw<{ u: number }[]>`SELECT user_id AS u FROM bookmarks WHERE wine_id = ${wineId}`).map(r => r.u)
   if (!owners.length) return
   await lockCravings(tx, owners)

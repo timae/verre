@@ -50,6 +50,7 @@ import { readFileSync } from 'node:fs'
 import { argValue, boundTransaction, checkApplyTarget, errText, targetFromEnv } from './lib/operatorGuard.mjs'
 import { COUNTRY_CODES } from '../packages/core/src/countries.ts'
 import { scrub } from '../packages/core/src/textScrub.ts'
+import { takeCatalogGate } from '../lib/catalogLock.ts'
 
 const SCRIPT = 'catalog-columns-update'
 const COLUMNS = ['id', 'country', 'description', 'vinification']
@@ -163,7 +164,13 @@ try {
 
   await prisma.$transaction(async (tx) => {
     Object.assign(out, await boundTransaction(tx, { apply, expectDb }))
-    if (apply) await tx.$executeRawUnsafe(`LOCK TABLE public.wine_products IN SHARE ROW EXCLUSIVE MODE`)
+    // The catalogue gate before any lock of its own (lib/catalogLock.ts): a
+    // delivery never interleaves with this load. Its origin stays unset (a
+    // catalogue load, `other` on the change journal).
+    if (apply) {
+      await takeCatalogGate(tx)
+      await tx.$executeRawUnsafe(`LOCK TABLE public.wine_products IN SHARE ROW EXCLUSIVE MODE`)
+    }
     const [live] = await tx.$queryRawUnsafe(digestSql(
       't.id, t.name, t.category, t.style, t.colour, t.sparkling, t.abv, t.grapes, t.region, t.scope, t.status, t.links_to, t.curator_locked, t.added_by, t.curated_by',
       'public.wine_products'))

@@ -37,9 +37,12 @@ const ALLOWED = ['lib/catalogEntries.ts', 'lib/catalogSearch.ts']
 // file → the number of read sites expected there, and why each may read rows.
 const EXPECTED = {
   // The mint chokepoint's validation reads: resolveCatalogLink checks a
-  // caller-supplied id is a real, linkable row (status, scope, the vintage's
-  // product). A tombstone is REFUSED there (link to the survivor), so nothing
-  // it reads is shown or counted.
+  // caller-supplied id is a real, linkable row (status, scope, the lead
+  // producer's status, the vintage's product). Since the catalogue gate (catalogue
+  // import PR 1) a pick FOLLOWS merges strictly: the merged-away id is resolved
+  // through `resolveEffectiveIds` and the SURVIVOR's row is checked the same way
+  // (raw reads of the picked and effective product + lead, the picked and
+  // effective vintage, an effective lead's status); nothing shown or counted.
   // The hard purge's reference clearing (catalogue model change § 5a, step
   // 5): the purged entity's own rows deleted and the product's vintages
   // listed to purge them first; nothing shown or counted.
@@ -50,7 +53,7 @@ const EXPECTED = {
   // so it reads the chain raw on purpose; nothing shown or counted.
   // A reported alcohol (0.2.0 build 2, `reportVintageAbv`): the vintage's own
   // delivered abv decides whether the report is written; nothing shown.
-  'lib/catalogWrite.ts': 17,
+  'lib/catalogWrite.ts': 20,
   // The search rebuild's drift report (step 7b): whether a doc's source row
   // still exists; existence only, nothing shown or counted.
   'scripts/lib/catalogSearchRebuild.mjs': 3,

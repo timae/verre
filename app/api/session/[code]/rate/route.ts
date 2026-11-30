@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { withCatalogPriority, catalogGateBusy } from '@/lib/catalogLock'
 import { resolveUser } from '@/lib/resolveUser'
 import { redis, k, touchWithMeta, bumpLastSeen, unhideCarousel, lifespanTTL } from '@/lib/redis'
 import { ensurePromoted, type WineMeta } from '@/lib/session'
@@ -14,7 +15,7 @@ import { scrub } from '@/lib/textSafe'
 import { checkRate, formatWait } from '@/lib/rateLimit'
 import { XP_REWARDS } from '@/lib/badges'
 import { engagementCascadeIn, reclaimImages } from '@/lib/engagementCascade'
-import { withSessionMutation, admitted, refuse, ContractCold, ContractRefused, ratingKeyWrite } from '@/lib/sessionMutation'
+import { withSessionMutation, admitted, refuse, ContractCold, ContractRefused, ContractCatalogBusy, ratingKeyWrite } from '@/lib/sessionMutation'
 import { contractFailure } from '@/lib/sessionRehydrate'
 import { openAsParticipant } from '@/lib/sessionRoute'
 import { lineupHiddenFor } from '@/lib/sessionState'
@@ -56,7 +57,13 @@ const noStore = { 'Cache-Control': 'private, no-store' }
 // 🔒 `viewer` (any form, optional): the wire identity the app queued the change
 // under; present and not the caller → 409 `{ wrongViewer: true }`, before
 // anything else.
-export async function POST(req: NextRequest, { params }: { params: Promise<{ code: string }> }) {
+// 🔒 An interactive rating save: its contracts (and the promotion or rebuild
+// it needs) may take the catalogue gate's reserved wait slot (lib/catalogLock.ts).
+export async function POST(req: NextRequest, ctx: { params: Promise<{ code: string }> }) {
+  return withCatalogPriority(() => handle(req, ctx))
+}
+
+async function handle(req: NextRequest, { params }: { params: Promise<{ code: string }> }) {
   if (!isSameOrigin(req)) return NextResponse.json({ error: 'forbidden' }, { status: 403 })
   const { code } = await params
   const c = normalizeCode(code)
@@ -162,7 +169,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   // Redis only any more); the next attempt retries the promotion.
   if (userId !== null) {
     try { await ensurePromoted(c, op.meta) }
-    catch (err) { console.error('[rate] promotion failed', { code: c, err }) }
+    catch (err) { if (err instanceof ContractCatalogBusy) return catalogGateBusy(); console.error('[rate] promotion failed', { code: c, err }) }
   }
 
   // The rate, inside the session mutation contract (redis-rehydration § 5.4,

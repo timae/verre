@@ -5,6 +5,7 @@ import { canUseCatalog } from '@/lib/catalogGate'
 import { resolveCatalogLink, catalogLinkRateKey, CatalogValidationError, denyCatalogRef, normalizeAbv, reportVintageAbv } from '@/lib/catalogWrite'
 import { mintEntries } from '@/lib/catalogAddFlow'
 import { loadEntries, entryKey, snapshotFromEntry, isReplayedCreate, type CatalogEntry, type EntrySnapshot } from '@/lib/catalogEntries'
+import { assertCatalogGate } from '@/lib/catalogLock'
 
 // ── The catalogue on every bottle write (catalogue model change step 4) ─────
 //
@@ -125,6 +126,7 @@ export async function applyLink(
   tx: Prisma.TransactionClient, link: Exclude<LinkRequest, { kind: 'none' }>, userId: number | null,
   existing?: { productId?: string | null; vintageId?: string | null },
 ): Promise<AppliedLink> {
+  assertCatalogGate(tx, 'applyLink')
   let productId: string, vintageId: string | null
   if (link.kind === 'create') {
     if (userId === null) throw new CatalogValidationError(GUEST_CREATE_REFUSED)
@@ -136,8 +138,7 @@ export async function applyLink(
     if (!r.productId) throw new CatalogValidationError(existing ? CANNOT_UNLINK : LINK_REQUIRED)
     productId = r.productId
     vintageId = r.vintageId
-    // The resolved vintage equals the body's today (a pick of a tombstone is
-    // refused); if picks ever follow merges (phase 3), this stays the effective one.
+    // The alcohol goes on the validated EFFECTIVE year (picks follow merges).
     if (link.abv !== null && vintageId !== null && userId !== null) await reportVintageAbv(tx, vintageId, link.abv, userId)
   }
   const entry = (await loadEntries([{ productId, vintageId }], tx)).get(entryKey(productId, vintageId))
@@ -155,6 +156,7 @@ export async function applyRelink(
   tx: Prisma.TransactionClient, link: LinkRequest, userId: number | null,
   current: { productId?: string | null; vintageId?: string | null },
 ): Promise<AppliedLink | null> {
+  assertCatalogGate(tx, 'applyRelink')
   if (link.kind === 'none') return null
   if (link.kind === 'create' && userId !== null && await isReplayedCreate(tx, current, link.body, userId)) return null
   return applyLink(tx, link, userId, current)

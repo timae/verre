@@ -4,13 +4,14 @@ import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { redis, k, scanKeys, lifespanTTL } from '@/lib/redis'
 import {
-  withSessionMutation, mutationHooks, ContractBusy, ContractGone, ContractCold, ContractConflict, ContractRefused, LockLost, type Fence, type MutationCtx,
+  withSessionMutation, mutationHooks, ContractBusy, ContractCatalogBusy, ContractGone, ContractCold, ContractConflict, ContractRefused, LockLost, type Fence, type MutationCtx,
 } from '@/lib/sessionMutation'
 import { readLiveRow, readRecordRoles, metaFromRecord, type SessionRow } from '@/lib/sessionRecord'
 import { disambiguateAgainst } from '@/lib/displayName.server'
 import type { AuthorizedIdentity, GrantStatus } from '@/lib/sessionGrant'
 import type { SessionMeta, WineMeta, RatingMeta } from '@/lib/session'
 import { recordLineup, reconcileLineup, projectLineup, parseLineup } from '@/lib/occurrences'
+import { catalogGateBusy } from '@/lib/catalogLock'
 export { recordLineup }
 
 // Rebuild and heal (docs/dev/proposals/redis-rehydration.md § 5; release-B plan
@@ -165,9 +166,11 @@ export type RehydrateResult = {
   plan?: RebuildPlan
   published?: Published
 }
-type RehydrateOpts = { force?: boolean; dryRun?: boolean; reseedRedisOnly?: boolean }
+// `propagateCatalogBusy`: a mutation's cold-cache recovery (lib/sessionMutation.ts)
+// gets the catalogue's refusal as such, not as 'restoring' (one gate wait, not two).
+type RehydrateOpts = { force?: boolean; dryRun?: boolean; reseedRedisOnly?: boolean; propagateCatalogBusy?: boolean }
 
-export async function rehydrateSession(code: string, { force = false, dryRun = false, reseedRedisOnly = true }: RehydrateOpts = {}): Promise<RehydrateResult> {
+export async function rehydrateSession(code: string, { force = false, dryRun = false, reseedRedisOnly = true, propagateCatalogBusy = false }: RehydrateOpts = {}): Promise<RehydrateResult> {
   if (!force && (await redis.exists([k.meta(code), k.wines(code)])) === 2) return { status: 'live', outcome: 'warm', state: 'warm' }
   const row = await readLiveRow(prisma, code)
   if (!row) {
@@ -183,6 +186,7 @@ export async function rehydrateSession(code: string, { force = false, dryRun = f
     const status: Liveness = r.outcome === 'absent' ? 'absent' : r.outcome === 'planned' && r.state === 'cold' ? 'restoring' : 'live'
     return { status, ...r }
   } catch (err) {
+    if (propagateCatalogBusy && err instanceof ContractCatalogBusy) throw err
     if (err instanceof ContractBusy) return { status: 'restoring', outcome: 'busy' }
     if (err instanceof LockLost) return { status: 'restoring', outcome: 'refused' }
     // The cache holds another incarnation than the record (never expected):
@@ -619,6 +623,9 @@ export function unavailable(status: 'absent' | 'restoring', notFound = 'not foun
 // response. Anything else is a 500, logged.
 export async function contractFailure(err: unknown, code: string, { busy = 503, label = 'contract' }: { busy?: number; label?: string } = {}): Promise<NextResponse> {
   if (err instanceof ContractRefused) return err.response
+  // A delivery holds the catalogue gate: 503 + Retry-After whatever the route's
+  // own busy status (lib/catalogLock.ts).
+  if (err instanceof ContractCatalogBusy) return catalogGateBusy()
   if (err instanceof ContractBusy || err instanceof LockLost) {
     return NextResponse.json({ error: 'busy, try again' }, { status: busy, headers: { 'Retry-After': '1', 'Cache-Control': 'private, no-store' } })
   }
@@ -635,14 +642,15 @@ export async function contractFailure(err: unknown, code: string, { busy = 503, 
 // ── The per-user heal and the entry-point re-seeds (§ 4.3) ───────────────────
 
 // The record admitted a `u:` caller the identities hash lacks: register them.
-// Bounded wait (500 ms) — on a busy lock the answer stays 'ok' without
+// Opportunistic: the catalogue gate is only TRIED (a delivery holding it skips
+// the heal, lib/catalogLock.ts). Bounded wait (500 ms) — on a busy lock the answer stays 'ok' without
 // registering (the grant decided; the roster entry is presentation, the next
 // poll retries). The contract re-reads the grant under the advisory lock and the
 // fenced HSET (+ EXPIRE — the hash may have been evicted) is the projection, so
 // a heal whose backend died cannot write after a kick took the lock (R5-2).
 export async function healRegistration(code: string, caller: AuthorizedIdentity): Promise<string | null> {
   try {
-    return await withSessionMutation(code, { label: 'heal', redisLock: { waitMs: 500 }, caller }, async (tx, ctx) => {
+    return await withSessionMutation(code, { label: 'heal', redisLock: { waitMs: 500 }, caller, catalogGate: 'try' }, async (tx, ctx) => {
       if (ctx.callerStatus !== 'ok') return null
       const identities = await redis.hGetAll(k.identities(code))
       if (identities[caller.id] != null) return identities[caller.id]
@@ -663,13 +671,13 @@ export async function healRegistration(code: string, caller: AuthorizedIdentity)
 }
 
 // The record answered banned/kicked and Redis lacks the entry: re-seed it so the
-// cheap SISMEMBER is right again (R2-11). No wait on the lock — busy → skip (the
-// record already decided). Re-read under the locks before the fenced SADD.
+// cheap SISMEMBER is right again (R2-11). No wait on the lock or the catalogue
+// gate — busy → skip (the record already decided). Re-read under the locks before the fenced SADD.
 export async function reseedRemoval(code: string, identityId: string, kind: 'banned' | 'kicked'): Promise<void> {
   const key = kind === 'banned' ? k.bans(code) : k.kicked(code)
   try {
     if (await redis.sIsMember(key, identityId)) return
-    await withSessionMutation(code, { label: `reseed:${kind}`, redisLock: { waitMs: 0 } }, async (tx, ctx) => {
+    await withSessionMutation(code, { label: `reseed:${kind}`, redisLock: { waitMs: 0 }, catalogGate: 'try' }, async (tx, ctx) => {
       if (!ctx.row) return
       const still = kind === 'banned'
         ? await tx.$queryRaw<{ x: number }[]>`SELECT 1 AS x FROM session_bans WHERE session_code = ${code} AND identity_id = ${identityId}`

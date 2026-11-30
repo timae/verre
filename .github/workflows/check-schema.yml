@@ -273,6 +273,8 @@ jobs:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
           REDIS_URL: redis://localhost:6379
           AUTH_SECRET: ci-only-catalog-every-write-secret-0123456789
+          # Prod's pool: § 20 runs more requests than this against a held catalogue gate.
+          DATABASE_CONNECTION_LIMIT: '6'
 
       # Catalogue model change step 5: cravings. One per (user, wine, vintage)
       # with its first source and stored moment; hidden while that source is

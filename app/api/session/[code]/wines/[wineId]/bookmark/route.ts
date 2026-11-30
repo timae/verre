@@ -14,6 +14,8 @@ import { saveBottle, unsaveBottle, NOT_IN_CATALOGUE, SAVE_LIMIT } from '@/lib/cr
 import { checkRate, formatWait } from '@/lib/rateLimit'
 import type { AuthorizedIdentity } from '@/lib/sessionGrant'
 import type { WineMeta } from '@/lib/session'
+import { ContractCatalogBusy } from '@/lib/sessionMutation'
+import { catalogGateBusy } from '@/lib/catalogLock'
 
 type Ctx = { params: Promise<{ code: string; wineId: string }> }
 
@@ -56,7 +58,7 @@ async function run(req: NextRequest, { params }: Ctx, on: boolean): Promise<Next
 
   if (on) {
     try { await ensurePromoted(c, opened.meta) }
-    catch (err) { console.error('[bookmark] promotion failed', { code: c, err }) }
+    catch (err) { if (err instanceof ContractCatalogBusy) return catalogGateBusy(); console.error('[bookmark] promotion failed', { code: c, err }) }
   }
   try {
     await withSessionMutation(c, { label: 'bookmark', caller: p.identity, bumpGen: true, expectedCreatedAt: opened.meta.createdAt }, async (tx, ctx) => {

@@ -15,6 +15,8 @@ import { isSameOrigin } from '@/lib/csrf'
 import { CatalogValidationError } from '@/lib/catalogWrite'
 import { prepareLink, applyLink, linkRequired, type AppliedLink } from '@/lib/catalogLink'
 import { entryKey } from '@/lib/catalogEntries'
+import { ContractCatalogBusy } from '@/lib/sessionMutation'
+import { catalogGateBusy } from '@/lib/catalogLock'
 
 type Ctx = { params: Promise<{ code: string }> }
 
@@ -133,7 +135,7 @@ export async function POST(req: NextRequest, { params }: Ctx) {
   // Redis-only and the add proceeds; the next logged-in act retries it.
   if (session?.user) {
     try { await ensurePromoted(c, meta) }
-    catch (err) { console.error('[wines] promotion failed', { code: c, err }) }
+    catch (err) { if (err instanceof ContractCatalogBusy) return catalogGateBusy(); console.error('[wines] promotion failed', { code: c, err }) }
   }
 
   // The add, inside the session mutation contract; the power re-decided from

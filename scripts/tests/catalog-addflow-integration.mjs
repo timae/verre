@@ -34,6 +34,7 @@
 // that masks a runtime bug" failure this repo has already been bitten by.
 
 import { createPrismaClient } from '../lib/prismaClient.mjs'
+import { gatedTx } from './lib/gatedTx.mts'
 import {
   searchProducers,
   similarProducers,
@@ -144,17 +145,17 @@ async function accepts(label, fn) {
 // than a looser one.
 const createProducer = (input, addedBy, tx) =>
   tx ? _createProducer(input, addedBy, tx)
-     : prisma.$transaction(t => _createProducer(input, addedBy, t))
+     : gatedTx(prisma, t => _createProducer(input, addedBy, t))
 const createProduct = (input, addedBy, collaboratorIds = [], tx) =>
   tx ? _createProduct(input, addedBy, collaboratorIds, tx)
-     : prisma.$transaction(t => _createProduct(input, addedBy, collaboratorIds, t))
+     : gatedTx(prisma, t => _createProduct(input, addedBy, collaboratorIds, t))
 // ⚠️ FORWARDS `opts` — an earlier version dropped it, so every vintage-grape
 // assertion ran against raw SQL instead of the real helper and removing the
 // helper's write left the suite green. The wrapper must not narrow the thing
 // under test.
 const createVintage = (productId, year, addedBy, abv = null, tx, opts) =>
   tx ? _createVintage(productId, year, addedBy, abv, tx, opts)
-     : prisma.$transaction(t => _createVintage(productId, year, addedBy, abv, t, opts))
+     : gatedTx(prisma, t => _createVintage(productId, year, addedBy, abv, t, opts))
 
 const TEST_USER = 970001
 
@@ -1232,14 +1233,18 @@ async function main() {
     () => resolveCatalogLink('p2missing00000000000', null), DENIED)
   await rejects("a vintage belonging to a DIFFERENT product is rejected",
     () => resolveCatalogLink(otherProduct.id, vintage.id), DENIED)
-  await rejects('linking to a merge tombstone is rejected',
-    async () => {
-      await prisma.$executeRawUnsafe(`
-        UPDATE wine_products SET status = 'linked', links_to = '${otherProduct.id}'
-         WHERE id = '${collabProduct.id}'`)
-      return resolveCatalogLink(collabProduct.id, null)
-    },
-    DENIED)
+  // Picks FOLLOW merges (contract v1 § 5.2, catalogue import plan § 7.4): a
+  // merged-away wine resolves to its survivor, and the survivor is stored. A
+  // RETIRED wine is denied like the rest.
+  await prisma.$executeRawUnsafe(`
+    UPDATE wine_products SET status = 'linked', links_to = '${otherProduct.id}'
+     WHERE id = '${collabProduct.id}'`)
+  eq(JSON.stringify(await resolveCatalogLink(collabProduct.id, null)), JSON.stringify({ productId: otherProduct.id, vintageId: null }),
+    'a pick of a merged-away wine follows to its survivor (the survivor is what gets stored)')
+  const retiredProduct = await createProduct({ name: 'P2TEST Retired Wine', producerId: survivor.id }, TEST_USER)
+  await prisma.$executeRawUnsafe(`UPDATE wine_products SET status = 'rejected' WHERE id = '${retiredProduct.id}'`)
+  await rejects('linking to a retired wine is rejected',
+    () => resolveCatalogLink(retiredProduct.id, null), DENIED)
   await rejects('linking to an owned-scope product is rejected',
     () => resolveCatalogLink('p2owned00000000000000', null), DENIED)
 
@@ -1251,7 +1256,7 @@ async function main() {
   for (const probe of [
     () => resolveCatalogLink('p2missing00000000000', null),
     () => resolveCatalogLink(otherProduct.id, vintage.id),
-    () => resolveCatalogLink(collabProduct.id, null),
+    () => resolveCatalogLink(retiredProduct.id, null),
     () => resolveCatalogLink('p2owned00000000000000', null),
   ]) {
     try { await probe() } catch (e) { denialMessages.push(String(e.message)) }
@@ -1600,7 +1605,7 @@ async function main() {
   // The create (INSERT-only) must store the link, and a brought-by reassign
   // must leave it alone.
   await prisma.$executeRawUnsafe(`DELETE FROM wines WHERE id = '${linkedWine.id}'`)
-  const ins = await prisma.$transaction(tx => insertOccurrence(tx, p2sid, linkedWine, null))
+  const ins = await gatedTx(prisma, tx => insertOccurrence(tx, p2sid, linkedWine, null))
   eq(ins, 'inserted', 'insertOccurrence creates the row')
   await prisma.$transaction(tx => reassignProvenance(tx, p2sid, linkedWine.id, 'a:00000000-0000-4000-8000-000000000003', 'Someone else'))
   const reassigned = await prisma.$queryRawUnsafe(
@@ -1614,7 +1619,7 @@ async function main() {
   // The strict whole-array copy (reconciliation, promotion), both arms.
   const archiveId = 'p2test_wine_archive'
   await prisma.$executeRawUnsafe(`DELETE FROM wines WHERE id = '${archiveId}'`)
-  await prisma.$transaction(tx => copyLineup(tx, p2sid, [linkedWine, { ...linkedWine, id: archiveId }]))
+  await gatedTx(prisma, tx => copyLineup(tx, p2sid, [linkedWine, { ...linkedWine, id: archiveId }]))
   const created = await prisma.$queryRawUnsafe(
     `SELECT product_id, vintage_id FROM wines WHERE id = '${archiveId}'`)
   eq(created[0]?.product_id, prod.id, 'copyLineup CREATE stores the right productId')
@@ -1622,7 +1627,7 @@ async function main() {
   // The UPDATE arm must carry it too — unlike provenance (frozen on purpose),
   // the link is deliberately MUTABLE, so a re-link or an identity-edit CLEAR
   // has to reach Postgres.
-  await prisma.$transaction(tx => copyLineup(tx, p2sid, [linkedWine, { ...linkedWine, id: archiveId, productId: null, vintageId: null }]))
+  await gatedTx(prisma, tx => copyLineup(tx, p2sid, [linkedWine, { ...linkedWine, id: archiveId, productId: null, vintageId: null }]))
   const clearedRow = await prisma.$queryRawUnsafe(
     `SELECT product_id, vintage_id FROM wines WHERE id = '${archiveId}'`)
   eq(clearedRow[0]?.product_id, null,
@@ -1630,7 +1635,7 @@ async function main() {
   // …and so must a re-link (catalogue model change step 4: the link and the
   // WHOLE snapshot in one statement). 🔒 VALUES, not presence: a transposition
   // (vintage_id written from the product id) violates the composite FK.
-  await prisma.$transaction(tx => relinkOccurrence(tx, p2sid, archiveId, { productId: prod.id, vintageId: vintage.id },
+  await gatedTx(prisma, tx => relinkOccurrence(tx, p2sid, archiveId, { productId: prod.id, vintageId: vintage.id },
     { name: 'P2 Relinked', producer: 'P2 Producer', vintage: '2019', type: 'red', colour: 'red', sparkling: false, abv: 13.5, grape: '', region: '', country: '' }))
   const relinkedRow = (await prisma.$queryRawUnsafe(
     `SELECT product_id, vintage_id, name, style, colour, abv::text AS abv FROM wines WHERE id = '${archiveId}'`))[0]
@@ -1965,7 +1970,7 @@ async function main() {
   const beforeCount = await prisma.$queryRawUnsafe(
     `SELECT count(*)::int AS n FROM producers WHERE name LIKE 'P2TEST Orphan%'`)
   try {
-    await prisma.$transaction(async tx => {
+    await gatedTx(prisma, async tx => {
       const p = await createProducer({ name: 'P2TEST Orphan Candidate' }, TEST_USER, tx)
       // A blank product name fails validation — standing in for any mid-mint
       // failure (bad style FK, constraint violation, lost connection).

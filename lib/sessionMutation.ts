@@ -10,13 +10,16 @@ import type { Identity } from '@/lib/identity'
 import { authInvalid, authRemoved } from '@/lib/authResponses'
 import type { SessionMeta } from '@/lib/session'
 import { publishSearchWords } from '@/lib/catalogWrite'
+import { takeCatalogGate, assertCatalogGate, CatalogGateBusy, type GateMode } from '@/lib/catalogLock'
 
 // The session mutation contract (docs/dev/proposals/redis-rehydration.md § 5.4;
 // release-B plan § 1.2). EVERY durable writer of a session participates:
 //
 //   1. the fenced Redis lock lock:session:{CODE}, when the writer writes a
 //      shared-state key (meta, wines, identities, bans, kicked) — Busy if held
-//   2. BEGIN + pg_advisory_xact_lock(hashtext('session:' || code))
+//   2. BEGIN + the catalogue gate SHARED (lib/catalogLock.ts: a delivery batch
+//      holds it exclusively; a bounded wait, busy → ContractBusy) +
+//      pg_advisory_xact_lock(hashtext('session:' || code))
 //   3. entry checks INSIDE both locks: the lease is still ours; meta read
 //      (incarnation); the live row FOR UPDATE; the caller re-resolved with a
 //      FRESH grant read (§ 4.7) — every gating decision is made from these
@@ -37,11 +40,17 @@ import { publishSearchWords } from '@/lib/catalogWrite'
 // and why nothing is ever GRANTED from the cache for a `u:` caller of a
 // Postgres-backed session — the grant read is the authority.
 //
-// 🔒 Lock order: Redis lock → advisory lock → row lock. Never take a Redis lock
-// while holding an advisory lock (account deletion's 'replan' exists for that).
+// 🔒 Lock order: Redis lock → catalogue gate → advisory lock → row lock. Never
+// take a Redis lock while holding an advisory lock (account deletion's 'replan'
+// exists for that).
 // Promotion runs BEFORE a route's own contract — the locks are not re-entrant.
 
 export class ContractBusy extends Error {}
+// The catalogue gate could not be had within its bound (lib/catalogLock.ts): a
+// delivery is applying. Busy like any other, but NOT a busy moment: a route's
+// own busy status (409 / 429), the create's next-code retry and the
+// best-effort promotion must not apply to it (contractFailure answers 503).
+export class ContractCatalogBusy extends ContractBusy {}
 // A rating-key write found another generation bump since this contract's own
 // (ratingKeyWrite): a busy-class refusal (503 + Retry-After), re-run once first.
 export class ContractSuperseded extends ContractBusy {}
@@ -138,6 +147,10 @@ export type MutationOpts = {
   // `timeoutMs` (Prisma's transaction timer) cannot end. OFF by default, so no
   // existing writer inherits it. Moment Defaults' bulk apply (lib/momentDefaults.ts).
   lockTimeoutMs?: number
+  // The catalogue gate (lib/catalogLock.ts), taken by EVERY attempt: 'wait'
+  // (default: a bounded wait) or 'try' (an opportunistic repair: skip when a
+  // delivery holds it). Either way a refusal is ContractBusy.
+  catalogGate?: GateMode
 }
 
 // Test seam (cutover suite): a no-op unless a suite replaces `at`.
@@ -181,8 +194,10 @@ export async function withSessionMutation<T>(
       // (a fresh bump, every decision re-made).
       if (err instanceof ContractSuperseded && superseded++ === 0) continue
       if (!(err instanceof ContractCold) || cold++ > 0) throw err
-      const { ensureSessionLive } = await import('@/lib/sessionRehydrate')
-      if ((await ensureSessionLive(code)) !== 'live') throw err
+      // A delivery holding the gate surfaces as ContractCatalogBusy (one wait;
+      // as 'restoring' the caller's contractFailure would rebuild and wait again).
+      const { rehydrateSession } = await import('@/lib/sessionRehydrate')
+      if ((await rehydrateSession(code, { propagateCatalogBusy: true })).status !== 'live') throw err
     }
   }
 }
@@ -206,6 +221,8 @@ async function attemptMutation<T>(
     let txRef: Prisma.TransactionClient | null = null
     const result = await prisma.$transaction(async (tx) => {
       txRef = tx
+      try { await takeCatalogGate(tx, opts.catalogGate ?? 'wait') }
+      catch (err) { if (err instanceof CatalogGateBusy) throw new ContractCatalogBusy(`${opts.label}: ${err.message}`); throw err }
       if (opts.lockTimeoutMs) await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${Math.max(1, Math.floor(opts.lockTimeoutMs))}ms`}, true)`
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${advisoryLockKey(code)}))`
       if (token && !(await sessionLockHeld(code, token))) throw new LockLost(code)
@@ -421,8 +438,9 @@ async function dropUncommittedKeys(code: string, createdAt: number, keys: string
 
 // ── The form that joins an existing transaction (account deletion, § 6) ──────
 //
-// Advisory locks first, in SORTED code order, then the live rows FOR UPDATE in
-// the same order. Two account deletions sort the same way and every
+// 🔒 The caller holds the catalogue gate already (its first lock: account
+// deletion, the purge). Advisory locks first, in SORTED code order, then the
+// live rows FOR UPDATE in the same order. Two account deletions sort the same way and every
 // single-session writer takes one advisory lock before any row lock, so neither
 // can wait on the other in a cycle. Callers that also lock a users row do it
 // AFTER this (see lib/accountDelete.ts). PG-only: no Redis command, so the
@@ -440,6 +458,7 @@ export async function withSessionLocks(
   tx: Prisma.TransactionClient,
   codes: Iterable<string>,
 ): Promise<Map<string, LockedSession | null>> {
+  assertCatalogGate(tx, 'withSessionLocks')
   const sorted = [...new Set(codes)].sort()
   for (const code of sorted) {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${advisoryLockKey(code)}))`

@@ -44,7 +44,7 @@ const ALLOWED = {
   'app/api/feed-items/[id]/like/route.ts': [4, 'like POST viewerCanSeePost / DELETE the D11 rule + postShownTo; the count only after the gate'],
   'app/api/feed-items/[id]/crave/route.ts': [1, 'crave from a post: the post read, then viewerCanSeePost before anything else (404)'],
   'app/api/me/bookmarks/route.ts': [1, 'Saved (own data): the post a craving was saved from, only to ask viewerCanSeePosts (its author) + postShownSql (the post) whether its photo and purchase link still show (never on the wire)'],
-  'app/api/checkins/route.ts': [2, 'had a sip source: viewerCanSeePost; the replayed / created envelope: own only (fi.user_id = caller)'],
+  'app/api/checkins/route.ts': [3, 'had a sip source: viewerCanSeePost; its link re-read in the gated transaction through the same post: postShownSql + the follow (the preflight ran viewerCanSeePost); the replayed / created envelope: own only (fi.user_id = caller)'],
   'app/api/checkins/[id]/route.ts': [4, 'owner-only edit / delete lookups (wrong owner = 404), the edit\'s own re-read inside its transaction'],
   'lib/outsideView.ts': [1, 'hiddenSessionIds: moment ids only (no post content), for the gated feed / profile authors'],
   'lib/profileLists.ts': [5, 'the post ids of the list rows (and the one impression\'s date): impressions only when gate.sees.posts, the id only while postHiddenSql says shown; a craving\'s (its session or check-in post) only with gate.sees.posts (or your own), the same rule; the post a craving was saved from, only to ask viewerCanSeePosts (author) + postShownSql (post) whether its bottle shows (never on the wire)'],

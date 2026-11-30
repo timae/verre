@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { withCatalogPriority } from '@/lib/catalogLock'
 import { resolveUser } from '@/lib/resolveUser'
 import { k, touchWithMeta } from '@/lib/redis'
 import { normalizeCode } from '@verre/core'
@@ -31,7 +32,14 @@ import { afterCommit } from '@/lib/afterCommit'
 // (engagementCascadeIn `ownClear`). 🔒 A Reset that finds no rating row here is
 // VERSION-NEUTRAL: the version row is per (user, bottle id), and an id from the
 // path may name a bottle of another moment. Guests keep the Redis-only delete.
-export async function DELETE(req: NextRequest, { params }: { params: Promise<{ code: string; wineId: string }> }) {
+// 🔒 An interactive rating save: its contracts (and the promotion or rebuild
+// it needs) may take the catalogue gate's reserved wait slot (lib/catalogLock.ts).
+export async function DELETE(req: NextRequest, ctx: { params: Promise<{ code: string; wineId: string }> }) {
+  return withCatalogPriority(() => handle(req, ctx))
+}
+
+async function handle(req: NextRequest, { params }: { params: Promise<{ code: string; wineId: string }> }) {
+
   if (!isSameOrigin(req)) return NextResponse.json({ error: 'forbidden' }, { status: 403 })
   const { code, wineId } = await params
   const c = normalizeCode(code)

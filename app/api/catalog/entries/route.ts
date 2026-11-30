@@ -5,6 +5,7 @@ import { checkRate } from '@/lib/rateLimit'
 import { canUseCatalog } from '@/lib/catalogGate'
 import { CatalogValidationError } from '@/lib/catalogWrite'
 import { mintEntries } from '@/lib/catalogAddFlow'
+import { CatalogGateBusy, catalogGateBusy } from '@/lib/catalogLock'
 
 // POST /api/catalog/entries — mint catalog entries for the add-a-wine flow.
 //
@@ -61,6 +62,7 @@ export async function POST(req: NextRequest) {
     const result = await mintEntries(body, userId)
     return NextResponse.json(result, { headers: { 'Cache-Control': 'private, no-store' } })
   } catch (err) {
+    if (err instanceof CatalogGateBusy) return catalogGateBusy()
     if (err instanceof CatalogValidationError) {
       return NextResponse.json({ error: err.message }, { status: 400 })
     }

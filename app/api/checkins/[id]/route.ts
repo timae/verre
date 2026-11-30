@@ -24,6 +24,7 @@ import { prepareLink, applyRelink, type AppliedLink } from '@/lib/catalogLink'
 import { loadEntries, entryKey } from '@/lib/catalogEntries'
 import { cleanBottleNotes } from '@/lib/session'
 import { bumpRatingVersion } from '@/lib/ratingVersions'
+import { takeCatalogGate, CatalogGateBusy, catalogGateBusy } from '@/lib/catalogLock'
 
 // Inlined S3 reclaim — the equivalent helper exported from lib/s3.ts gets
 // silently dropped by Next 15.5 / webpack 5.98 when more than two named
@@ -271,6 +272,9 @@ export async function PATCH(req: NextRequest, { params }: Ctx) {
   try {
     txResult = await prisma.$transaction(async (tx) => {
     mintTx = tx
+    // The catalogue gate, the FIRST lock (lib/catalogLock.ts): a delivery
+    // batch never interleaves with a re-link, a mint or a report.
+    await takeCatalogGate(tx)
     // 🔒 A link that writes to the catalogue (a create, a reported alcohol)
     // takes the author's user row FOR KEY SHARE FIRST: account deletion holds
     // that row FOR UPDATE before it deletes their standalone ratings, and the
@@ -385,7 +389,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx) {
     }
 
     return { updatedWine, updatedRating, updatedFeedItem, updatedImageUrl: resolvedImageUrl }
-    })
+    // 10 s like the session contract: the gate may take up to 3 s of it.
+    }, { timeout: 10_000 })
     // A re-link `create`'s new search words, after the COMMIT (lib/catalogWrite.ts).
     void publishSearchWords(mintTx)
   } catch (err) {
@@ -397,6 +402,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx) {
     // cascaded the rating between our findUnique and the tx.rating.update;
     // surface as 404. Other Prisma errors bubble as 500.
     if (freshUploadUrl) reclaimImage(freshUploadUrl)
+    if (err instanceof CatalogGateBusy) return catalogGateBusy()
     const errCode = (err as { code?: string })?.code
     if (errCode === 'P2025') {
       return NextResponse.json({ error: 'not found' }, { status: 404 })
@@ -609,9 +615,10 @@ async function patchSessionRating(req: NextRequest, feedItemId: number, sessionI
     res = code
       ? await withSessionMutation(code, { label: 'checkin-patch', readMeta: false, redisLock: mayReap ? { waitMs: 3000 } : false, bumpGen: 'best-effort' },
           async (tx, ctx) => { const r = await run(tx, code, ctx); if (r instanceof NextResponse) throw new ContractRefused(r); return r })
-      : await prisma.$transaction(tx => run(tx, null, null))
+      : await prisma.$transaction(async tx => { await takeCatalogGate(tx); return run(tx, null, null) }, { timeout: 10_000 })
   } catch (err) {
     if (err instanceof ContractRefused) return err.response
+    if (err instanceof CatalogGateBusy) return catalogGateBusy()
     if (err instanceof ContractBusy || err instanceof LockLost) {
       return NextResponse.json({ error: 'busy, try again' }, { status: 503, headers: { 'Retry-After': '1' } })
     }
@@ -673,8 +680,18 @@ export async function DELETE(req: NextRequest, { params }: Ctx) {
   // standalone with sessionId=NULL; if the user later bookmarks it from
   // somewhere else the row needs to survive). Orphaned wine rows are a
   // known acceptable cost of the no-dedup policy.
-  // rating-write: EXEMPT
-  await prisma.rating.delete({ where: { id: feedItem.rating.id } })
+  // Under the catalogue gate (lib/catalogLock.ts): the cascade reaches saves
+  // that name this post.
+  try {
+    await prisma.$transaction(async tx => {
+      await takeCatalogGate(tx)
+      // rating-write: EXEMPT
+      await tx.rating.delete({ where: { id: feedItem.rating!.id } })
+    }, { timeout: 10_000 })
+  } catch (err) {
+    if (err instanceof CatalogGateBusy) return catalogGateBusy()
+    throw err
+  }
 
   for (const url of urlsToReclaim) reclaimImage(url)
   return NextResponse.json({ ok: true })
