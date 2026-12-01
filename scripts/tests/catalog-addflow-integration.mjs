@@ -1098,7 +1098,7 @@ async function main() {
     'a bare wineProduct.create (no lead link) is rejected at COMMIT',
     () => prisma.wineProduct.create({
       data: { id: 'p2nolead000000000000', name: 'P2TEST Leadless', category: 'wine',
-              scope: 'shared', status: 'provisional', grapes: [], curatorLocked: [] },
+              scope: 'shared', status: 'provisional', grapes: [] },
     }),
     'has no lead producer',
   )
