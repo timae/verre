@@ -111,8 +111,10 @@ const AUTH_SESSION_RAW = /\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+auth_sessions
 // fails. A positive list is the only form that cannot be evaded by a
 // multi-line statement, a schema-qualified `public.auth_sessions`, or a
 // `TRUNCATE TABLE` the verb regex never heard of (Codex review, 2026-11-04).
-// The one permitted statement is retention, not revocation: it deletes
-// user_sessions rows already revoked ≥90 days. auth_sessions is deliberately
+// The permitted statements are retention, not revocation: one deletes
+// user_sessions rows already revoked ≥90 days; the other clears the stored
+// catalogue-import ACK bodies past their expiry (catalog_import_batches only,
+// no identity table, docs/dev/catalog-import.md). auth_sessions is deliberately
 // NOT prunable from SQL at all — a raw DELETE there can strand a Redis copy
 // that is ahead of its row (see pruneExpiredNativeSessions in identityStore,
 // which retires expired native rows through Better Auth instead). Anything
@@ -122,6 +124,7 @@ const inSqlScope = (f) => f.startsWith('prisma/maintenance/') && f.endsWith('.sq
 const normalizeSql = (stmt) => stmt.replace(/\s+/g, ' ').trim()
 const SQL_ALLOWED = new Set([
   "DELETE FROM user_sessions WHERE revoked_at < NOW() - INTERVAL '90 days'",
+  'UPDATE catalog_import_batches SET ack = NULL WHERE ack IS NOT NULL AND ack_expires_at <= now()',
 ].map(normalizeSql))
 // Statements with their 1-based start line. Comments are blanked (not removed)
 // so line numbers survive; string literals here are simple enough that a `;`

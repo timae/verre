@@ -664,6 +664,12 @@ async function main() {
                   ELSE 'P2TEST Cuvee ' || substr(md5((g * 7)::text), 1, 10) END,
              'wine', 'shared', 'confirmed', '{}', now(), now()
         FROM generate_series(1, 30000) g`)
+    // ⚠️ ANALYZE between the two loads: the change journal's trigger on product_producers joins
+    // wine_products with a plan cached per connection, made when this suite's earlier writes saw the
+    // table nearly empty; reused for 30,000 links it seq-scans the table once per link (48 s locally,
+    // over the 60 s limit on a CI runner). ANALYZE refreshes the statistics and drops that plan.
+    // Only a bulk load into a freshly emptied catalogue meets it (prisma/CLAUDE.md § change journal).
+    await tx.$executeRawUnsafe('ANALYZE wine_products')
     await tx.$executeRawUnsafe(`
       INSERT INTO product_producers (product_id, producer_id, role, created_at)
       SELECT 'p2pseed' || lpad(g::text, 14, '0'), 'p2seed' || lpad(g::text, 15, '0'), 'lead', now()
