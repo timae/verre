@@ -11,8 +11,13 @@
 // (conditional-import-by-runtime pattern).
 import { ensureGeoData } from '@/lib/geoData'
 import { scheduleNativeSessionPrune } from '@/lib/nativeSessionPrune'
+import { apiKeys } from '@/lib/catalogApi/auth'
 
 export async function register() {
+  // CATALOG_API_KEYS validated at boot: a bad value is logged and the catalogue API runs
+  // with NO keys (every route 401), never a crash of the app (lib/catalogApi/auth.ts).
+  const keys = apiKeys()
+  if (keys.error) console.error(`[catalog-api] CATALOG_API_KEYS ignored, the catalogue API answers 401: ${keys.error}`)
   await ensureGeoData()
   scheduleNativeSessionPrune()
 }

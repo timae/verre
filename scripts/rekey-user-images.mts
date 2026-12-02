@@ -48,6 +48,7 @@ import { pathToFileURL } from 'node:url'
 import { S3Client, ListObjectsV2Command, CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
 import { createPrismaClient } from './lib/prismaClient.mjs'
 import { imageKey, type ImageKind } from '../lib/imageKeys.ts'
+import { takeCatalogGate } from '../lib/catalogLock.ts'
 import type { PrismaClient } from '@prisma/client'
 
 type Mode = 'dry' | 'apply' | 'reclaim'
@@ -229,7 +230,10 @@ async function runModes(opts: RunOpts) {
       // (account deletion's form, lib/sessionMutation.ts withSessionLocks:
       // hashtext('session:' || code)), then their rows FOR UPDATE, then the
       // user. A bottle edit holds its moment's locks before its wine row; taking
-      // the wine rows first would deadlock with it.
+      // the wine rows first would deadlock with it. Before all of them, the
+      // catalogue gate SHARED, as every writer that locks moments does: a
+      // catalogue delivery locks the same moments under it exclusively.
+      await takeCatalogGate(tx)
       const codes = (await tx.$queryRaw<{ code: string }[]>`
         SELECT DISTINCT s.code FROM wines w JOIN sessions s ON s.id = w.session_id
          WHERE w.image_url = ANY(${urls}::text[]) AND s.deleted_at IS NULL AND s.code IS NOT NULL ORDER BY s.code`).map(r => r.code)

@@ -87,10 +87,27 @@ async function mint(producer: string, name: string, opts: { region?: string; vin
     if (!pid) { pid = (await createProducer({ name: producer, website: MARK }, null, tx)).id; producers.set(producer, pid) }
     const p = await createProduct({ name, producerId: pid, region: opts.region }, null, [], tx)
     for (const [year, status] of opts.vintages ?? []) {
-      await tx.$executeRawUnsafe(`INSERT INTO wine_vintages (id, product_id, year, status, curator_locked, created_at, updated_at) VALUES ($1, $2, $3, $4, '{}', now(), now())`,
+      await tx.$executeRawUnsafe(`INSERT INTO wine_vintages (id, product_id, year, status, created_at, updated_at) VALUES ($1, $2, $3, $4, now(), now())`,
         `b7v${p.id.slice(0, 10)}${year}`, p.id, year, status)
     }
     return p.id
+  })
+  await publishSearchWords(tx0)
+  products.set(`${producer}|${name}`, id)
+  return id
+}
+// An OWNED wine: minted owned, raw (no app writer mints one), with its doc. A scope never
+// changes (the catalogue import's guard, 20261201090300), so it can't be flipped later.
+async function mintOwned(producer: string, name: string): Promise<string> {
+  let tx0: Tx | null = null
+  const id = await gatedTx(app, async (tx) => {
+    tx0 = tx
+    const pid = producers.get(producer)!
+    const wid = `b7o${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+    await tx.$executeRawUnsafe(`INSERT INTO wine_products (id, name, category, scope, status, grapes, created_at, updated_at) VALUES ($1, $2, 'wine', 'owned', 'provisional', '{}', now(), now())`, wid, name)
+    await tx.$executeRawUnsafe(`INSERT INTO product_producers (product_id, producer_id, role, created_at) VALUES ($1, $2, 'lead', now())`, wid, pid)
+    await indexProduct(tx, wid)
+    return wid
   })
   await publishSearchWords(tx0)
   products.set(`${producer}|${name}`, id)
@@ -106,11 +123,11 @@ async function seed(prefix: string, n: number, opts: { name: (g: number) => stri
   await gatedTx(app, async (tx) => {
     for (let i = 0; i < rows.length; i += 500) {
       const chunk = rows.slice(i, i + 500)
-      await tx.$executeRawUnsafe(`INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
-        SELECT x.id, x.name, 'confirmed', '{}', now(), now() FROM unnest($1::text[], $2::text[]) AS x(id, name)`,
+      await tx.$executeRawUnsafe(`INSERT INTO producers (id, name, status, created_at, updated_at)
+        SELECT x.id, x.name, 'confirmed', now(), now() FROM unnest($1::text[], $2::text[]) AS x(id, name)`,
         chunk.map(g => `b7s${prefix}p${String(g).padStart(5, '0')}`), chunk.map(g => (opts.producer ?? (() => `Seedhaus ${prefix} ${g}`))(g)))
-      await tx.$executeRawUnsafe(`INSERT INTO wine_products (id, name, category, scope, status, region, grapes, curator_locked, created_at, updated_at)
-        SELECT x.id, x.name, 'wine', x.scope, x.status, x.region, '{}', '{}', now(), now() FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) AS x(id, name, scope, status, region)`,
+      await tx.$executeRawUnsafe(`INSERT INTO wine_products (id, name, category, scope, status, region, grapes, created_at, updated_at)
+        SELECT x.id, x.name, 'wine', x.scope, x.status, x.region, '{}', now(), now() FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) AS x(id, name, scope, status, region)`,
         chunk.map(g => `b7s${prefix}w${String(g).padStart(5, '0')}`), chunk.map(opts.name),
         chunk.map(g => opts.scope?.(g) ?? 'shared'), chunk.map(g => opts.status?.(g) ?? 'confirmed'), chunk.map(g => opts.region?.(g) ?? null))
       await tx.$executeRawUnsafe(`INSERT INTO product_producers (product_id, producer_id, role, created_at)
@@ -258,8 +275,8 @@ async function main() {
   await mint('Albert MarxExtra', 'Hauswein', { region: 'Pfalz' })
   await db.$executeRawUnsafe(`UPDATE producers SET status = 'rejected' WHERE id = $1`, producers.get('Junk Haus'))
   // A linked vintage (a merged-away year) never counts as the wine having it.
-  await db.$executeRawUnsafe(`INSERT INTO wine_vintages (id, product_id, year, status, links_to, curator_locked, created_at, updated_at)
-    VALUES ($1, $2::text, 2015, 'linked', (SELECT id FROM wine_vintages WHERE product_id = $2::text AND year = 2013), '{}', now(), now())`, 'b7vlinked2015', P('Pichler-Krutzler', 'Kellerberg Riesling'))
+  await db.$executeRawUnsafe(`INSERT INTO wine_vintages (id, product_id, year, status, links_to, created_at, updated_at)
+    VALUES ($1, $2::text, 2015, 'linked', (SELECT id FROM wine_vintages WHERE product_id = $2::text AND year = 2013), now(), now())`, 'b7vlinked2015', P('Pichler-Krutzler', 'Kellerberg Riesling'))
 
   const KELLERBERG = [P('F.X. Pichler', 'Dürnsteiner Kellerberg Grüner Veltliner Smaragd'), P('Pichler-Krutzler', 'Kellerberg Riesling'), P('Josef Pichler', 'Kellerberg Selection')]
   const PICHLER_WINES = [...products.entries()].filter(([k]) => /^(F\.X\. Pichler|Pichler-Krutzler|Rudi Pichler|Weingut Pichler|Josef Pichler)\|/.test(k)).map(([, v]) => v)
@@ -432,7 +449,7 @@ async function main() {
   const ulmeOther = await mint('Ulme Kellerei', 'Vieux Grand Reserve')
   const tann = await mint('Tannberg', 'Cuvée 2000', { vintages: [[2000, 'confirmed']] })
   const tannSurvivor = await mint('Tannberg', 'Grand Vin', { vintages: [[2000, 'confirmed']] })
-  const secret = await mint('Ulme Kellerei', 'Geheim Blend')
+  const secret = await mintOwned('Ulme Kellerei', 'Geheim Blend')
   const open = await mint('Ulme Kellerei', 'Offen Blend')
   const kalmusBrut = await mint('Sauer', 'Kalmus Brut')
   const kalmusTomb = await mint('Sauer', 'Kalmus Bruut')
@@ -450,7 +467,6 @@ async function main() {
     for (const [from, to] of [[alderReserve, birchSelection], [ulme[0], ulmeSurvivor], [ulme[1], ulmeSurvivor], [tann, tannSurvivor], [secret, open], [kalmusTomb, kalmusArch]]) {
       await tx.$executeRawUnsafe(`UPDATE wine_products SET status = 'linked', links_to = $2 WHERE id = $1`, from, to)
     }
-    await tx.$executeRawUnsafe(`UPDATE wine_products SET scope = 'owned' WHERE id = $1`, secret)
     await tx.$executeRawUnsafe(`UPDATE wine_products SET status = 'archived' WHERE id = $1`, kalmusArch)
     for (const id of [alderReserve, birchSelection]) await indexProduct(tx, id)
     await indexProducer(tx, alder)
@@ -709,7 +725,7 @@ async function main() {
   // not lock the newly found (lower-sorted) row after a higher one; it is told
   // to retry (Codex 2026-11-21).
   {
-    await db.$executeRawUnsafe(`INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at) VALUES ('b7slocka', 'Lock A', 'confirmed', '{}', now(), now()), ('b7slockb', 'Lock B', 'confirmed', '{}', now(), now()) ON CONFLICT DO NOTHING`)
+    await db.$executeRawUnsafe(`INSERT INTO producers (id, name, status, created_at, updated_at) VALUES ('b7slocka', 'Lock A', 'confirmed', now(), now()), ('b7slockb', 'Lock B', 'confirmed', now(), now()) ON CONFLICT DO NOTHING`)
     const held = gate(), started = gate()
     const merge = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`SELECT id FROM producers WHERE id = 'b7slockb' FOR UPDATE`)
@@ -729,10 +745,10 @@ async function main() {
   // A chain REPLACED during the wait (Codex r2): 1 → 5 becomes 1 → 3 while the
   // writer waits on 1; it locked 1 and 5, so 3 could only come after 5.
   {
-    await db.$executeRawUnsafe(`INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at) VALUES
-      ('b7slk3', 'Lock 3', 'confirmed', '{}', now(), now()), ('b7slk5', 'Lock 5', 'confirmed', '{}', now(), now()) ON CONFLICT DO NOTHING`)
-    await db.$executeRawUnsafe(`INSERT INTO producers (id, name, status, links_to, curator_locked, created_at, updated_at) VALUES
-      ('b7slk1', 'Lock 1', 'linked', 'b7slk5', '{}', now(), now()) ON CONFLICT DO NOTHING`)
+    await db.$executeRawUnsafe(`INSERT INTO producers (id, name, status, created_at, updated_at) VALUES
+      ('b7slk3', 'Lock 3', 'confirmed', now(), now()), ('b7slk5', 'Lock 5', 'confirmed', now(), now()) ON CONFLICT DO NOTHING`)
+    await db.$executeRawUnsafe(`INSERT INTO producers (id, name, status, links_to, created_at, updated_at) VALUES
+      ('b7slk1', 'Lock 1', 'linked', 'b7slk5', now(), now()) ON CONFLICT DO NOTHING`)
     const held = gate(), started = gate()
     const remerge = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`SELECT id FROM producers WHERE id = 'b7slk1' FOR UPDATE`)

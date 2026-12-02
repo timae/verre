@@ -12,7 +12,7 @@ import {
 } from '@/lib/session'
 import { ensureSessionLive, ratingsLost } from '@/lib/sessionRehydrate'
 import { redactWine } from '@/lib/wineRedaction'
-import { loadEntries, entryKey, type CatalogEntry } from '@/lib/catalogEntries'
+import { loadEntries, loadEntriesConsistent, entryKey, snapshotFromEntry, type CatalogEntry } from '@/lib/catalogEntries'
 import { savedFlags } from '@/lib/cravings'
 import { readSnapshots, snapshotFor, type BottleSnapshot } from '@/lib/occurrences'
 import { blockPairIds } from '@/lib/userBlock'
@@ -253,15 +253,37 @@ async function readSnapshotsFailSoft(c: string, wines: WineMeta[]): Promise<Map<
   catch (err) { console.error('[wines] bottle snapshots unavailable, serving the cached kind:', err); return new Map() }
 }
 
+// A guest moment's line-up, always current (catalogue import plan § 7.5): its bottles live only
+// in the cache, so the catalogue's changes can't follow them there; a read shows each linked
+// bottle's copied details (name, producer, year text, grape, region, origin, kind) from its
+// entry as it NOW resolves, keyed by the cached pair, read in ONE consistent snapshot. The
+// kind travels as the bottle's snapshot (`snapshotFor` matches it to this served row), so a
+// blind row keeps its allow-list (colour and sparkling only, lib/wineRedaction.ts). No entry
+// (purged, or the read failed): the cached snapshot stands.
+async function guestOverlay(wines: WineMeta[]): Promise<{ wines: WineMeta[]; entries: Map<string, CatalogEntry>; snapshots: Map<string, BottleSnapshot> }> {
+  const entries = await loadEntriesConsistent(wines)
+  const snapshots = new Map<string, BottleSnapshot>()
+  const out = wines.map((w) => {
+    const e = w.productId ? entries.get(entryKey(w.productId, w.vintageId)) : undefined
+    if (!e) return w
+    const snap = snapshotFromEntry(e)
+    snapshots.set(w.id, { colour: e.colour, sparkling: e.sparkling, abv: e.abv, productId: w.productId ?? null, vintageId: w.vintageId ?? null, revealedAt: w.revealedAt ?? null })
+    return { ...w, name: snap.name, producer: snap.producer, vintage: snap.vintage, grape: snap.grape, type: snap.type, region: snap.region || undefined, country: snap.country || undefined }
+  })
+  return { wines: out, entries, snapshots }
+}
+
 // `wines` is the lineup the route loaded absent-aware (openSession /
-// loadLiveWines) — never a `[]` standing in for an evicted key.
+// loadLiveWines) — never a `[]` standing in for an evicted key. `mode` (the
+// session authority check's, lib/sessionRoute.ts servedLineup): only a
+// CONFIRMED Redis-only moment gets the live catalogue overlay.
 export async function buildWinesView(
   c: string,
   meta: SessionMeta,
   identity: AuthorizedIdentity,
   identities: Record<string, string>,
-  wines: WineMeta[],
-  { echo = false }: { echo?: boolean } = {},
+  servedWines: WineMeta[],
+  { echo = false, mode = 'unknown' }: { echo?: boolean; mode?: 'record' | 'redis-only' | 'unknown' } = {},
 ): Promise<WireWine[]> {
   const isUserHost = isHostByIdentity(meta, identity)
 
@@ -275,7 +297,11 @@ export async function buildWinesView(
   // The catalogue entries of the linked bottles, merges followed (ONE read,
   // lib/catalogEntries.ts). A blind row never uses them (redactWine replaces
   // `entry` whole), but they are read once for the line-up either way.
-  const [adderLookup, entries, snapshots] = await Promise.all([buildAdderLookup(wines, identities), loadEntriesFailSoft(wines), readSnapshotsFailSoft(c, wines)])
+  const overlay = mode === 'redis-only' ? await guestOverlay(servedWines) : null
+  const wines = overlay?.wines ?? servedWines
+  const [adderLookup, entries, snapshots] = overlay
+    ? [await buildAdderLookup(wines, identities), overlay.entries, overlay.snapshots]
+    : await Promise.all([buildAdderLookup(wines, identities), loadEntriesFailSoft(wines), readSnapshotsFailSoft(c, wines)])
 
   // Provenance strip (Moment Setup → "Show Who Brought Each Impression").
   // When the host turned attribution OFF, wineToWire nulls the adder name +
@@ -334,14 +360,24 @@ export async function buildWinesView(
 // the "Wine N" stub. (The wine POST's echo stays a plain wineToWire: the adder
 // just typed the bottle.)
 export async function buildWinesEcho(c: string, meta: SessionMeta, identity: AuthorizedIdentity, wines: WineMeta[]): Promise<WireWine[]> {
-  return buildWinesView(c, meta, identity, await redis.hGetAll(k.identities(c)), wines)
+  return buildWinesView(c, meta, identity, await redis.hGetAll(k.identities(c)), wines, { mode: lineupModes.get(wines) })
+}
+
+// The line-up a write returns, marked by the write that knows its moment's mode (a Redis-only
+// moment's `mutateWines` branch: `markRedisOnly`), so its echo gets the same live overlay as the
+// read (catalogue import plan § 7.5). Unmarked: no overlay (a record-backed moment's line-up is
+// the record's, which the import keeps current itself).
+const lineupModes = new WeakMap<WineMeta[], 'redis-only'>()
+export function markRedisOnly(lineup: WineMeta[]): WineMeta[] {
+  lineupModes.set(lineup, 'redis-only')
+  return lineup
 }
 
 // A single bottle's echo, picked out of the view. The hide-line-up gate is
 // skipped for it alone (`echo`): its writer (a host, or a provider editing
 // their own bottle) just wrote it; blind redaction still applies.
 export async function buildWineEcho(c: string, meta: SessionMeta, identity: AuthorizedIdentity, wines: WineMeta[], wineId: string): Promise<WireWine | null> {
-  const view = await buildWinesView(c, meta, identity, await redis.hGetAll(k.identities(c)), wines, { echo: true })
+  const view = await buildWinesView(c, meta, identity, await redis.hGetAll(k.identities(c)), wines, { echo: true, mode: lineupModes.get(wines) })
   return view.find(w => w.id === wineId) ?? null
 }
 

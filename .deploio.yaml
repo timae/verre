@@ -39,6 +39,16 @@ scheduledJobs:
     size: micro
     retries: 0
     timeout: 5m0s
+  # Catalogue import: clear the stored ACK bodies past their retention (180 days real,
+  # 30 days dry run). The slot rows stay (the batch numbers stay final); the routes
+  # already answer 410 ack_expired from `ack_expires_at`, so a missed run changes no
+  # answer. SQL in prisma/maintenance/ (in git). Daily, off-peak.
+  - name: "catalog-import-retention"
+    command: 'sh -c "cd /migrate && node node_modules/prisma/build/index.js db execute --file prisma/maintenance/catalog-import-retention.sql"'
+    schedule: "30 3 * * *"
+    size: micro
+    retries: 0
+    timeout: 5m0s
   # Refresh the geo IP→country tables into S3 from public RIR data. Weekly
   # (Sunday 04:00) — country allocations barely drift. Best-effort: the script
   # swallows errors and keeps the existing S3 copy. The app downloads the tables

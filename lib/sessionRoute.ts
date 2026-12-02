@@ -10,6 +10,7 @@ import { readGateGrant, readGrant, grantStatus, cacheAdmission, authorized, type
 import { reserveMiss, settleMiss, chargeMissOnce, getClientIp, formatWait } from '@/lib/rateLimit'
 import { prisma } from '@/lib/prisma'
 import { redis, k } from '@/lib/redis'
+import { markRedisOnly } from '@/lib/sessionState'
 
 // ── The entrance gate (leak-fixes F2) ────────────────────────────────────────
 //
@@ -162,12 +163,17 @@ export async function openAsParticipant(
 // cache is the fallback only where nothing says it is behind: an unreconciled
 // moment (NULL: today's cache is what was served before this release) or a
 // failed state read (Postgres unreachable). Lists and enrichment never call this.
-export type Served = { wines: WineMeta[]; meta: SessionMeta; identity: AuthorizedIdentity }
+// `mode` (catalogue import plan § 7.5): 'record' = a Postgres-backed moment; 'redis-only' = the
+// record was read and has no row (a guest moment: its line-up gets the live catalogue overlay,
+// lib/sessionState.ts buildWinesView); 'unknown' = the authority could not be read (the cached
+// line-up as cached, no overlay).
+export type LineupMode = 'record' | 'redis-only' | 'unknown'
+export type Served = { wines: WineMeta[]; meta: SessionMeta; identity: AuthorizedIdentity; mode: LineupMode }
 // A caller no longer admitted: the removed bounce (banned / kicked) or invalid.
 const refused = (status: string): NextResponse =>
   status === 'banned' || status === 'kicked' ? authRemoved('removed from session') : authInvalid()
 export async function servedLineup(code: string, opened: OpenedLive, identity: AuthorizedIdentity): Promise<Served | NextResponse> {
-  const cached: Served = { wines: opened.wines, meta: opened.meta, identity }
+  const cached = (mode: LineupMode): Served => ({ wines: opened.wines, meta: opened.meta, identity, mode })
   let state: { sessionId: number; revision: number | null } | undefined
   try {
     if (identity.grant) state = { sessionId: identity.grant.sessionId, revision: identity.grant.lineupRevision }
@@ -178,10 +184,10 @@ export async function servedLineup(code: string, opened: OpenedLive, identity: A
     }
   } catch (err) {
     console.error('[lineup] the revision read failed, serving the cached line-up', { code, err })
-    return cached
+    return cached('unknown')
   }
-  if (!state) return cached
-  if (state.revision !== null && opened.wrev === String(state.revision)) return cached
+  if (!state) return cached('redis-only')
+  if (state.revision !== null && opened.wrev === String(state.revision)) return cached('record')
   try {
     const r = await refreshLineup(code, opened.meta.createdAt, identity)
     if (r === 'absent') return unavailable('absent')
@@ -190,12 +196,12 @@ export async function servedLineup(code: string, opened: OpenedLive, identity: A
     // a caller no longer admitted gets the answer a fresh request would (r4).
     if (r !== 'busy') {
       if (r.callerStatus && r.callerStatus !== 'ok') return refused(r.callerStatus)
-      return { wines: r.lineup, meta: r.meta, identity: r.caller ?? identity }
+      return { wines: r.lineup, meta: r.meta, identity: r.caller ?? identity, mode: 'record' }
     }
   } catch (err) {
     console.error('[lineup] the refresh failed', { code, err })
   }
-  if (state.revision === null) return cached
+  if (state.revision === null) return cached('record')
   try {
     // The line-up FIRST, then the settings and the caller's grant: a settings
     // tightening lands in the cache before its COMMIT, so settings read after
@@ -217,7 +223,7 @@ export async function servedLineup(code: string, opened: OpenedLive, identity: A
     // Exactly participantOrBanned's read rule: only 'ok' (a meta-proven host
     // missing from the roster is no participant for a read).
     if (status !== 'ok') return refused(status)
-    return { wines, meta, identity: fresh ? authorized(identity, fresh, identity.incarnation, identity.denied) : identity }
+    return { wines, meta, identity: fresh ? authorized(identity, fresh, identity.incarnation, identity.denied) : identity, mode: 'record' }
   } catch (err) {
     console.error('[lineup] the record read failed', { code, err })
     return sessionRestoring()
@@ -246,7 +252,7 @@ export async function hostLineupWrite(
       if (!ctx.row) {
         const next = await mutateWines(ctx.fence!, ops.redisOnly)
         if (isMutateReject(next)) throw refuse(rejectStatus, next.reject)
-        return { lineup: next, revision: null }
+        return { lineup: markRedisOnly(next), revision: null }
       }
       const revision = (await reconcileLineup(tx, ctx))!
       const r = await ops.record(tx, ctx.row.id)

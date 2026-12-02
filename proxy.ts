@@ -98,6 +98,11 @@ async function signedInWebCaller(req: NextRequest): Promise<boolean> {
 // /me needs NextAuth's `authorized` redirect; /api/* needs the gates above.
 // Matched /api request bodies are buffered up to 10 MB by Next; the largest
 // Verre body is the 3 MB image cap (lib/s3.ts).
+// 🔒 The catalogue machine API (`/api/catalog/v1` and below) is NOT matched: no
+// proxy buffer (its routes read the body through their own 5 MiB capped reader
+// after the signature) and no app gates (the version floor would answer a
+// signed machine request; its own 401 comes first). Pinned against the built
+// server: scripts/tests/catalog-import-sender.mts.
 export const config = {
-  matcher: ['/me/:path*', '/api/:path*'],
+  matcher: ['/me/:path*', '/api', '/api/((?!catalog/v1(?:/|$)).*)'],
 }

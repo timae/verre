@@ -507,6 +507,9 @@ Existing `wines` rows predate the catalog. A one-time backfill links them — th
 
 ## Catalog maintenance (import/refresh contract)
 
+> **Superseded in part (2026-11-30, catalogue import contract v1; built 2026-12, `docs/dev/catalog-import.md`).** The path is the signed import API described there. A delivery's values now apply AS SENT, into user-created entries too (no import review on our side); a delivery may merge, unmerge, retire and unretire entries directly (recorded and reversible, never a delete); bottles and saves follow. The text below is kept as the design history.
+
+
 Ongoing catalog writes have **one owner — the app**: an internal authenticated import path. Nothing else holds prod DB credentials. The one-time initial seed against a completely fresh catalog is the sole direct exception (fenced below).
 
 - **Identity:** machine writes authenticate as a dedicated, **rotatable service principal** with narrow catalog-write scope — never a human user or admin role.
@@ -560,6 +563,9 @@ Ongoing catalog writes have **one owner — the app**: an internal authenticated
 
 ### 🔒 Pre-delivery decisions (ruled 2026-11-12)
 
+> **Reversed in part (2026-11-30):** "staff apply or deny each change" and the never-overwrite rule for facts no longer hold for deliveries (they apply as sent, contract v1); the merge-tombstone-as-review-proposal rule of 2026-08-18 is replaced by direct merges from the import. The decisions below are kept as recorded.
+
+
 Decisions only, recorded when they were made; the full phase-4 import design comes later and must honour them.
 
 - **Changed values go through an import review.** A delivery that changes a value we already store (colour and sparkling included) is never applied on its own: staff apply or deny each change, one by one or in bulk. Changes to curator-locked fields are listed separately and can be bulk-selected too; applying one keeps the field locked (on the new value) and is audited. A lock is only ever removed by an explicit unlock. Corrections in the app stay possible as before (a curator edit; a creator edits their own entry until someone else rates it, then proposals).
@@ -571,6 +577,9 @@ Decisions only, recorded when they were made; the full phase-4 import design com
 - **Contract to-dos** (phase 4): the import accepts an update to an existing user-created entry; provisional to confirmed via that delivery; the redirect / tombstone shape in both directions; the "not the same wine" undo record on the pull.
 
 ### Seed + the truncate fence
+
+> **Since the catalogue import (2026-12):** truncate is refused by a trigger on every catalogue table, and corrections, merges and retirements arrive through the import (`docs/dev/catalog-import.md`). The fence below is history.
+
 
 The initial seed runs once against a fresh catalog and mints our nanoids; all seed rows land `confirmed`. **Truncate + reload is valid only while the catalog is fresh — before any `wines.productId`/`vintageId` exists. After the first user link it is forbidden, permanently**, and enforced: the seed script refuses to run if `SELECT 1 FROM wines WHERE product_id IS NOT NULL OR vintage_id IS NOT NULL LIMIT 1` returns a row. **Once the import path is live (phase 4)**, all later refreshes are ID-keyed upserts through it — update in place, insert new, never delete-and-recreate — so identities and every user link survive every refresh. Before then, see the window below.
 

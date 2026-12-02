@@ -134,6 +134,9 @@ async function mintIn(body: Record<string, unknown>, userId: number, tx: Prisma.
   if (collaboratorIds.some(v => typeof v !== 'string' || !v)) {
     throw new CatalogValidationError('collaboratorIds must all be non-empty strings')
   }
+  // The same bound as a delivery's producer set (catalogue import interpretation 32: at most
+  // 20 links, the lead included), so no stored entry is larger than the pull is sized for.
+  if (new Set(collaboratorIds).size > 19) throw new CatalogValidationError('at most 19 collaborating producers')
 
   // ── Branch 2: existing product, missing vintage ──────────────────────────
   // No new product or producer. The vintage is minted directly under the

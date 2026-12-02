@@ -5,9 +5,10 @@ import { sessionLockKey, LockLost } from '@/lib/sessionLock'
 import { nanoid } from 'nanoid'
 import { ContractNeedsLease, type Fence, type MutationCtx } from '@/lib/sessionMutation'
 import type { WineMeta } from '@/lib/session'
-import { loadEntries, entryKey, type EntrySnapshot } from '@/lib/catalogEntries'
+import { loadEntries, entryKey, snapshotFromEntry, type EntrySnapshot } from '@/lib/catalogEntries'
 import { copyRatingVersions } from '@/lib/ratingVersions'
 import { assertCatalogGate } from '@/lib/catalogLock'
+import { clip } from '@/lib/textSafe'
 
 // Occurrence persistence (docs/dev/proposals/wine-catalog-model-change.md § 8a;
 // build step 3). In a Postgres-backed moment the RECORD decides every bottle
@@ -68,7 +69,7 @@ function snapshotSets(style: Prisma.Sql): Prisma.Sql {
     abv = CASE WHEN w.abv IS NULL AND ${style} IS NOT DISTINCT FROM 'nonalc' THEN 0 ELSE w.abv END`
 }
 
-const cut = (v: string | undefined | null, n: number) => (v ? v.slice(0, n) : null)
+const cut = (v: string | undefined | null, n: number) => (v ? clip(v, n) : null)
 const revealedDate = (v: string | null | undefined) => (v ? new Date(v) : null)
 
 // ── Reading the record ──────────────────────────────────────────────────────
@@ -255,6 +256,9 @@ export async function copyCachedLineup(tx: Prisma.TransactionClient, ctx: Mutati
     if (round === 2) throw new Error(`${ctx.code}: ${lost.length} cached bottle(s) could not be copied in (an id taken meanwhile)`)
     for (const [orig] of lost) ids.set(orig, nanoid())
   }
+  // The copied bottles' details from their entries as they resolve NOW (the guest moment was
+  // always shown current, catalogue import plan § 7.5; the cache keeps what was picked).
+  await refreshSnapshots(tx, [...ids.values()])
   const moved = [...ids].filter(([orig, id]) => orig !== id)
   for (const [orig, id] of moved) {
     // rating-write: COPIES
@@ -320,8 +324,13 @@ async function sanitizeForRecord(tx: Prisma.TransactionClient, wines: WineMeta[]
   const products = new Set(pids.length ? (await tx.$queryRaw<{ id: string }[]>`SELECT id FROM wine_products WHERE id = ANY(${pids}::text[])`).map(r => r.id) : [])
   const vintages = new Map(vids.length ? (await tx.$queryRaw<{ id: string; product_id: string }[]>`SELECT id, product_id FROM wine_vintages WHERE id = ANY(${vids}::text[])`).map(r => [r.id, r.product_id]) : [])
   return wines.map((w) => {
-    const productId = typeof w.productId === 'string' && products.has(w.productId) ? w.productId : null
-    const vintageId = productId && typeof w.vintageId === 'string' && vintages.get(w.vintageId) === productId ? w.vintageId : null
+    // The pair is built from the stored YEAR's current raw parent (catalogue import plan § 7.5:
+    // a delivery may have moved the year since the guest picked it; the key needs the pair the
+    // year has now): a year that still exists keeps its id under its current wine; a missing
+    // year drops to the wine; a missing wine with no year left unlinks (the snapshot stays).
+    const year = typeof w.vintageId === 'string' ? vintages.get(w.vintageId) : undefined
+    const productId = year ?? (typeof w.productId === 'string' && products.has(w.productId) ? w.productId : null)
+    const vintageId = year ? w.vintageId as string : null
     const revealedAt = typeof w.revealedAt === 'string' && !Number.isNaN(Date.parse(w.revealedAt)) ? w.revealedAt : null
     const addedByIdentityId = typeof w.addedByIdentityId === 'string' && IDENTITY.test(w.addedByIdentityId) ? w.addedByIdentityId : undefined
     // Text the columns can hold: a string (else absent), without NUL bytes.
@@ -354,7 +363,7 @@ export async function copyLineup(tx: Prisma.TransactionClient, sessionId: number
   const provenance = (w: WineMeta): [string | null, string | null] =>
     w.addedByIdentityId?.startsWith('u:') && !liveAdders.has(w.addedByIdentityId)
       ? [null, '[deleted]']
-      : [w.addedByIdentityId ?? null, w.addedByDisplayName?.slice(0, 64) ?? null]
+      : [w.addedByIdentityId ?? null, (w.addedByDisplayName == null ? null : clip(w.addedByDisplayName, 64))]
   // A linked bottle's pair and abv come from its entry (a guest moment's picks
   // reach the record here, at promotion): the cached `type` cannot say a
   // sparkling rosé or an abv. 🔒 The entry's pair is taken only while it still
@@ -371,7 +380,7 @@ export async function copyLineup(tx: Prisma.TransactionClient, sessionId: number
     const snap = e && derives(e.colour, e.sparkling) ? { colour: e.colour, sparkling: e.sparkling } : snapshotOf(style)
     const abv = e ? e.abv : style === 'nonalc' ? 0 : null
     return Prisma.sql`(
-      ${w.id}, ${sessionId}, 'session', ${w.name.slice(0, 255)}, ${cut(w.producer, 255)}, ${cut(w.vintage, 4)}, ${cut(w.grape, 255)},
+      ${w.id}, ${sessionId}, 'session', ${clip(w.name, 255)}, ${cut(w.producer, 255)}, ${cut(w.vintage, 4)}, ${cut(w.grape, 255)},
       ${style}, ${snap.colour}, ${snap.sparkling}, ${abv}::numeric,
       ${w.imageUrl || null}, ${cut(w.description, 1000)}, ${cut(w.region, 255)},
       ${cut(w.country, 2)}, ${cut(w.vinification, 1000)}, ${cut(w.purchaseUrl, 1000)},
@@ -433,7 +442,7 @@ export async function insertOccurrence(
   tx: Prisma.TransactionClient, sessionId: number, w: WineMeta, at: number | null, entry?: EntrySnapshot,
 ): Promise<'inserted' | 'mine' | 'conflict'> {
   assertCatalogGate(tx, 'insertOccurrence')
-  let adder = w.addedByIdentityId ?? null, adderName = w.addedByDisplayName?.slice(0, 64) ?? null
+  let adder = w.addedByIdentityId ?? null, adderName = (w.addedByDisplayName == null ? null : clip(w.addedByDisplayName, 64))
   if (adder && /^u:\d{1,18}$/.test(adder)) {
     const live = await tx.$queryRaw<{ id: number }[]>`SELECT id FROM users WHERE id = ${Number(adder.slice(2))} FOR KEY SHARE`
     if (!live[0]) { adder = null; adderName = '[deleted]' }
@@ -447,7 +456,7 @@ export async function insertOccurrence(
     INSERT INTO wines (id, session_id, origin, name, producer, vintage, grape, style, colour, sparkling, abv, image_url, description,
                        region, country, vinification, purchase_url, revealed_at, added_by_identity_id,
                        added_by_display_name, product_id, vintage_id, position)
-    VALUES (${w.id}, ${sessionId}, 'session', ${w.name.slice(0, 255)}, ${cut(w.producer, 255)}, ${cut(w.vintage, 4)}, ${cut(w.grape, 255)},
+    VALUES (${w.id}, ${sessionId}, 'session', ${clip(w.name, 255)}, ${cut(w.producer, 255)}, ${cut(w.vintage, 4)}, ${cut(w.grape, 255)},
             ${style}, ${snap.colour}, ${snap.sparkling}, ${abv}::numeric,
             ${w.imageUrl || null}, ${cut(w.description, 1000)}, ${cut(w.region, 255)},
             ${cut(w.country, 2)}, ${cut(w.vinification, 1000)}, ${cut(w.purchaseUrl, 1000)},
@@ -481,10 +490,42 @@ export async function relinkOccurrence(
 ): Promise<number> {
   assertCatalogGate(tx, 'relinkOccurrence')
   return tx.$executeRaw`
-    UPDATE wines SET name = ${s.name.slice(0, 255)}, producer = ${cut(s.producer, 255)}, vintage = ${cut(s.vintage, 4)},
+    UPDATE wines SET name = ${clip(s.name, 255)}, producer = ${cut(s.producer, 255)}, vintage = ${cut(s.vintage, 4)},
       grape = ${cut(s.grape, 255)}, style = ${cut(s.type, 64)}, colour = ${s.colour}, sparkling = ${s.sparkling}, abv = ${s.abv}::numeric,
       region = ${cut(s.region, 255)}, country = ${cut(s.country, 2)}, product_id = ${link.productId}, vintage_id = ${link.vintageId}
      WHERE id = ${id} AND session_id IS NOT DISTINCT FROM ${sessionId}`
+}
+
+// The catalogue changed under linked bottles (the catalogue import, build plan § 7.3): each
+// bottle's copied details from its entry as it NOW resolves (merges followed), the columns a
+// re-link writes (relinkOccurrence), never the stored link ids. A bottle whose link no longer
+// resolves to an entry keeps its snapshot. One UPDATE per 1,000 bottles, only rows that change.
+// The caller bumps the line-up revision of every moment holding one of them.
+export async function refreshSnapshots(tx: Prisma.TransactionClient, wineIds: string[]): Promise<number> {
+  assertCatalogGate(tx, 'refreshSnapshots')
+  if (!wineIds.length) return 0
+  const rows = await tx.$queryRaw<{ id: string; product_id: string; vintage_id: string | null }[]>`
+    SELECT id, product_id, vintage_id FROM wines WHERE id = ANY(${wineIds}::text[]) AND product_id IS NOT NULL ORDER BY id`
+  const entries = await loadEntries(rows.map(r => ({ productId: r.product_id, vintageId: r.vintage_id })), tx)
+  const values = rows.flatMap((r) => {
+    const e = entries.get(entryKey(r.product_id, r.vintage_id))
+    if (!e) return []
+    const snap = snapshotFromEntry(e)
+    return [Prisma.sql`(${r.id}::text, ${clip(snap.name, 255)}::text, ${cut(snap.producer, 255)}::text, ${cut(snap.vintage, 4)}::text,
+      ${cut(snap.grape, 255)}::text, ${cut(snap.type, 64)}::text, ${snap.colour}::text, ${snap.sparkling}::boolean, ${snap.abv}::numeric,
+      ${cut(snap.region, 255)}::text, ${cut(snap.country, 2)}::text)`]
+  })
+  let changed = 0
+  for (let i = 0; i < values.length; i += 1000) {
+    changed += await tx.$executeRaw`
+      UPDATE wines w SET name = v.name, producer = v.producer, vintage = v.vintage, grape = v.grape, style = v.style,
+             colour = v.colour, sparkling = v.sparkling, abv = v.abv, region = v.region, country = v.country
+        FROM (VALUES ${Prisma.join(values.slice(i, i + 1000))}) AS v(id, name, producer, vintage, grape, style, colour, sparkling, abv, region, country)
+       WHERE w.id = v.id
+         AND (w.name, w.producer, w.vintage, w.grape, w.style, w.colour, w.sparkling, w.abv, w.region, w.country)
+             IS DISTINCT FROM (v.name, v.producer, v.vintage, v.grape, v.style, v.colour, v.sparkling, v.abv, v.region, v.country)`
+  }
+  return changed
 }
 
 // The bottle's OWN fields (ruled 2026-11-20: "About" and vinification stay on

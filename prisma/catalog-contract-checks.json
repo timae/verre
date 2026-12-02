@@ -405,7 +405,7 @@
     "bookmarks.bookmarks_source_item_id_fkey=FOREIGN KEY (source_item_id) REFERENCES feed_items(id) ON DELETE SET NULL",
     "bookmarks.bookmarks_source_session_id_fkey=FOREIGN KEY (source_session_id) REFERENCES sessions(id)",
     "bookmarks.bookmarks_user_id_fkey=FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE",
-    "bookmarks.bookmarks_vintage_id_product_id_fkey=FOREIGN KEY (vintage_id, product_id) REFERENCES wine_vintages(id, product_id)",
+    "bookmarks.bookmarks_vintage_id_product_id_fkey=FOREIGN KEY (vintage_id, product_id) REFERENCES wine_vintages(id, product_id) ON UPDATE CASCADE",
     "bookmarks.bookmarks_wine_id_fkey=FOREIGN KEY (wine_id) REFERENCES wines(id) ON DELETE CASCADE",
     "producers.producers_added_by_fkey=FOREIGN KEY (added_by) REFERENCES users(id) ON DELETE SET NULL",
     "producers.producers_curated_by_fkey=FOREIGN KEY (curated_by) REFERENCES users(id) ON DELETE SET NULL",
@@ -426,6 +426,6 @@
     "wines.wines_category_style_fkey=FOREIGN KEY (category, style) REFERENCES category_styles(category, style)",
     "wines.wines_product_id_fkey=FOREIGN KEY (product_id) REFERENCES wine_products(id)",
     "wines.wines_session_id_fkey=FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE SET NULL",
-    "wines.wines_vintage_id_product_id_fkey=FOREIGN KEY (vintage_id, product_id) REFERENCES wine_vintages(id, product_id)"
+    "wines.wines_vintage_id_product_id_fkey=FOREIGN KEY (vintage_id, product_id) REFERENCES wine_vintages(id, product_id) ON UPDATE CASCADE"
   ]
 }

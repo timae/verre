@@ -621,7 +621,9 @@ model Wine {
   // that pair. Enforced exactly when both columns are set (MATCH SIMPLE).
   // Named catalogVintage, not `vintage` — the scalar `vintage` above is the
   // historical year snapshot on the instance and is a different thing.
-  catalogVintage     WineVintage?   @relation(fields: [vintageId, productId], references: [id, productId], onDelete: NoAction, onUpdate: NoAction)
+  // ON UPDATE CASCADE (catalogue import, 20261201090400): a year moved to another
+  // wine carries its bottles (the FK pin allows it on this key and bookmarks' only).
+  catalogVintage     WineVintage?   @relation(fields: [vintageId, productId], references: [id, productId], onDelete: NoAction, onUpdate: Cascade)
 
   @@index([sessionId, addedByIdentityId])
   // Roll-up path for the product/vintage aggregate pages (phase 5) and the
@@ -832,7 +834,8 @@ model Bookmark {
   user            User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   wine            Wine?     @relation(fields: [wineId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   product         WineProduct? @relation(fields: [productId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  catalogVintage  WineVintage? @relation(fields: [vintageId, productId], references: [id, productId], onDelete: NoAction, onUpdate: NoAction)
+  // ON UPDATE CASCADE: a moved year carries its saves (20261201090400).
+  catalogVintage  WineVintage? @relation(fields: [vintageId, productId], references: [id, productId], onDelete: NoAction, onUpdate: Cascade)
   sourceSession   Session?  @relation(fields: [sourceSessionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   // The post this craving was made from (NULL in a moment): decides who may see
   // its photo on the craver's lists (ruled 2026-11-20). SET NULL with the post.
@@ -1255,10 +1258,8 @@ model StaffRoleAudit {
 //                status by CHECK ((status='linked') = (links_to IS NOT NULL))
 //                and CHECK (links_to <> id). Chains are KEPT, not flattened —
 //                reads resolve transitively with a visited set + depth cap.
-//   curatorLocked  text[] of field names whose NULL (or {}) is AUTHORITATIVE.
-//                The import fill-null path and read-time group coalescing both
-//                skip a locked field. Fill-null cannot otherwise distinguish
-//                "unknown" from "a curator deliberately cleared a wrong value".
+//   (curatorLocked was DROPPED, 20261201090500: contract v1 has no field locks;
+//                a delivery names exactly the fields it sets, and null clears.)
 //   addedBy / curatedBy   SetNull — community catalog rows are NEVER cascaded
 //                by a user deletion.
 //   *Folded      GENERATED columns (raw SQL — Prisma can't express them),
@@ -1309,10 +1310,6 @@ model Producer {
   regionFolded  String?   @default(dbgenerated("catalog_fold_v1((region)::text)")) @map("region_folded")
   status        String    @default("provisional") @db.VarChar(16)
   linksTo       String?   @map("links_to") @db.VarChar(21)
-  // @ignore: the catalogue import (part 2) drops this column. The client must not
-  // write it (it would send the default on every insert), or this release fails
-  // every mint once the column is gone. Nothing reads it.
-  curatorLocked String[]  @default([]) @map("curator_locked") @ignore
   addedBy       Int?      @map("added_by")
   curatedBy     Int?      @map("curated_by")
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -1374,7 +1371,7 @@ model WineProduct {
   // import contract, despite the clash with presentation colour in TS.
   colour        String?   @db.VarChar(16)
   // No unknown state, by ruling: a wrong default is fixed by an edit, not by
-  // enrichment, so it needs no curatorLocked semantics.
+  // enrichment.
   sparkling     Boolean   @default(false)
   // ⚠️ Prisma Decimal serializes to a JSON STRING ("13.50"), not a number.
   // EVERY API response surfacing this must coerce via Number() — the
@@ -1387,9 +1384,9 @@ model WineProduct {
   // missingness rule — the scalar COALESCE(existing, incoming) fill would
   // freeze every grape-less row FOREVER (for a non-null column `existing` is
   // never null, so COALESCE always returns it, silently). Arrays fill on
-  // cardinality(existing) = 0; scalars keep the strict IS NULL rule. A
-  // DELIBERATE empty becomes authoritative only via curatorLocked — that lock
-  // is the only mechanism available for arrays. If known-empty ever becomes
+  // cardinality(existing) = 0; scalars keep the strict IS NULL rule. Since
+  // contract v1 (catalogue import) a delivery sets `grapes` explicitly and `[]`
+  // is a value; field locks (curatorLocked) are gone. If known-empty ever becomes
   // load-bearing, the additive fix is a `grapesKnown` flag alongside.
   grapes        String[]  @default([])
   // Optional override of the producer's region. Transitional string, like
@@ -1405,8 +1402,8 @@ model WineProduct {
   // list): never filled from producers.country and never a read-time fallback to
   // it (that is the company's home). A blend across countries is NULL.
   // description / vinification: plain English, NULL or not blank through the
-  // fold. All three are label identity on a blind row, enrichable (fill NULL
-  // only) and may be named in curatorLocked.
+  // fold. All three are label identity on a blind row, set by a delivery like
+  // every other field (contract v1).
   country       String?   @db.VarChar(2)
   description   String?   @db.VarChar(1000)
   vinification  String?   @db.VarChar(1000)
@@ -1427,10 +1424,6 @@ model WineProduct {
   scope         String    @db.VarChar(16)
   status        String    @default("provisional") @db.VarChar(16)
   linksTo       String?   @map("links_to") @db.VarChar(21)
-  // @ignore: the catalogue import (part 2) drops this column. The client must not
-  // write it (it would send the default on every insert), or this release fails
-  // every mint once the column is gone. Nothing reads it.
-  curatorLocked String[]  @default([]) @map("curator_locked") @ignore
   addedBy       Int?      @map("added_by")
   curatedBy     Int?      @map("curated_by")
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -1561,10 +1554,6 @@ model WineVintage {
   // a vintage is SELECTED from the product view, never searched.
   status        String    @default("provisional") @db.VarChar(16)
   linksTo       String?   @map("links_to") @db.VarChar(21)
-  // @ignore: the catalogue import (part 2) drops this column. The client must not
-  // write it (it would send the default on every insert), or this release fails
-  // every mint once the column is gone. Nothing reads it.
-  curatorLocked String[]  @default([]) @map("curator_locked") @ignore
   addedBy       Int?      @map("added_by")
   curatedBy     Int?      @map("curated_by")
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -1660,11 +1649,19 @@ model CatalogAudit {
   // The merge target. Null for every non-merge action.
   targetId    String?  @map("target_id") @db.VarChar(21)
   // 'merge' | 'unmerge' | 'confirm' | 'reject' | 'archive' | 'lock_field' |
-  // 'unlock_field' | 'purge' | 'edit' (CHECK in the migration).
+  // 'unlock_field' | 'purge' | 'edit' | 'retire' | 'unretire' (CHECK in the
+  // migrations). A re-point is a 'merge' carrying the ORIGINAL prior_status.
   action      String   @db.VarChar(24)
   priorStatus String?  @map("prior_status") @db.VarChar(16)
   actorId     Int?     @map("actor_id")
   reason      String?  @db.VarChar(255)
+  // 'user' | 'staff' | 'import' | 'system' (CHECK); NULL = a row from before
+  // the catalogue import (never backfilled). An import row names its delivery
+  // row (all three set exactly for 'import', CHECK).
+  actorKind     String? @map("actor_kind") @db.VarChar(8)
+  importSession String? @map("import_session") @db.VarChar(64)
+  importBatch   Int?    @map("import_batch")
+  importPos     Int?    @map("import_pos")
   // 🔒 Server-assigned; a trigger overwrites any supplied value with now(),
   // and UPDATE/DELETE are blocked — same append-only regime as
   // staff_role_audit, for the same reason.
@@ -1699,16 +1696,172 @@ model CatalogReviewItem {
   // typed it (SET NULL on deletion: the value stays). At most ONE open report
   // per vintage (partial unique `catalog_review_items_open_abv_key`, not in the
   // datamodel); the CHECKs tie `abv` to the reason and the reason to a vintage.
-  // The year getting its own abv settles its open report (the trigger
-  // `wine_vintages_abv_settles_report`, 20261128120000: resolvedAt set,
-  // resolvedBy NULL; a hand resolution whose resolver was deleted looks the same).
+  // A change of the year's abv to a different value (NULL to a value included)
+  // settles its open report (the trigger `wine_vintages_abv_settles_report`,
+  // 20261128120000, any change since 20261202090000: resolvedAt set, resolvedBy
+  // NULL; a hand resolution whose resolver was deleted looks the same).
   abv        Decimal?  @db.Decimal(4, 2)
   reportedBy Int?      @map("reported_by")
+  // How a report was closed (catalogue import, 20261201090000): 'value-set' (the
+  // year's alcohol changed: the settle trigger), 'not-taken' (the data side's
+  // close), 'staff' (by hand), 'unknown' (closed before that release); NULL
+  // exactly while open (CHECK). `note`: the close reason. 🔒 An alcohol report's
+  // exported fields change only open → closed (the trigger
+  // `catalog_review_items_report_guard`): never reopened, never rewritten.
+  resolution String?   @db.VarChar(16)
+  note       String?   @db.VarChar(255)
   resolver   User?     @relation("ReviewItemResolver", fields: [resolvedBy], references: [id], onDelete: SetNull, onUpdate: NoAction)
   reporter   User?     @relation("ReviewItemReporter", fields: [reportedBy], references: [id], onDelete: SetNull, onUpdate: NoAction)
 
   @@index([entityType, entityId])
   @@map("catalog_review_items")
+}
+
+// ── The catalogue import's records (catalogue import, 20261201090200) ──────
+// The data side's deliveries (contract v1 § 4): one row per session id (theirs,
+// never reused), one per SEALED batch number. 🔒 Never deleted (DELETE and
+// TRUNCATE raise); an expired ACK body is NULLed, its slot stays. One REAL
+// session open at a time (the partial unique `catalog_import_sessions_one_open_real`,
+// not in the datamodel). State and close fields agree by CHECK. No key into
+// the catalogue.
+model CatalogImportSession {
+  id             String               @id @db.VarChar(64)
+  dryRun         Boolean              @map("dry_run")
+  large          Boolean
+  expected       Json
+  openSha        String               @map("open_sha") @db.Char(64)
+  keyId          String               @map("key_id") @db.VarChar(64)
+  pinContract    String               @map("pin_contract") @db.VarChar(16)
+  pinFold        String               @map("pin_fold")
+  pinFingerprint String               @map("pin_fingerprint")
+  pinGeneration  String               @map("pin_generation")
+  openedAt       DateTime             @default(now()) @map("opened_at") @db.Timestamptz(6)
+  lastSealedAt   DateTime?            @map("last_sealed_at") @db.Timestamptz(6)
+  // 'open' | 'closed' | 'abandoned'; closeAction 'finalize' | 'abandon' | 'expiry'.
+  state          String               @default("open") @db.VarChar(16)
+  closeAction    String?              @map("close_action") @db.VarChar(16)
+  closeSha       String?              @map("close_sha") @db.Char(64)
+  closedAt       DateTime?            @map("closed_at") @db.Timestamptz(6)
+  result         Json?
+  batches        CatalogImportBatch[]
+
+  @@map("catalog_import_sessions")
+}
+
+model CatalogImportBatch {
+  sessionId    String               @map("session_id") @db.VarChar(64)
+  n            Int
+  bodySha      String               @map("body_sha") @db.Char(64)
+  // 'applied' | 'refused' | 'dry-run-ok' | 'dry-run-refused'.
+  outcome      String               @db.VarChar(16)
+  rowsTotal    Int                  @map("rows_total")
+  opCounts     Json                 @map("op_counts")
+  ack          Json?
+  sealedAt     DateTime             @default(now()) @map("sealed_at") @db.Timestamptz(6)
+  ackExpiresAt DateTime             @map("ack_expires_at") @db.Timestamptz(6)
+  session      CatalogImportSession @relation(fields: [sessionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([sessionId, n])
+  @@map("catalog_import_batches")
+}
+
+// Session ids used after a restore's recovery point (docs/dev/deployment.md):
+// the open route refuses them. Empty in normal operation.
+model CatalogImportReservedId {
+  id         String   @id @db.VarChar(64)
+  reservedAt DateTime @default(now()) @map("reserved_at") @db.Timestamptz(6)
+  reason     String   @db.VarChar(255)
+
+  @@map("catalog_import_reserved_ids")
+}
+
+// ── The catalogue change journal (catalogue import, 20261201090300) ────────
+// 🔒 Written ONLY by the migration's triggers: statement triggers on the five
+// catalogue tables and catalog_review_items write `catalog_feed_pending`; the
+// DEFERRED constraint trigger `catalog_feed_number` numbers them at COMMIT under
+// the counter row. Never written by the app (the pull reads them). Writers commit
+// at READ COMMITTED and never `SET CONSTRAINTS ALL IMMEDIATE`. No key into the
+// catalogue. Vocabulary = the wire's (contract v1 § 7.1).
+model CatalogFeed {
+  n             BigInt   @id
+  // producer | wine | year | report (a report id as text)
+  entityType    String   @map("entity_type") @db.VarChar(8)
+  entityId      String   @map("entity_id") @db.VarChar(21)
+  // create | update | merge | unmerge | retire | unretire | delete | open | close
+  op            String   @db.VarChar(16)
+  // import | app | other; actor user | staff on app only
+  originKind    String   @map("origin_kind") @db.VarChar(8)
+  originActor   String?  @map("origin_actor") @db.VarChar(8)
+  originSession String?  @map("origin_session") @db.VarChar(64)
+  originBatch   Int?     @map("origin_batch")
+  // NULL for a non-import origin; `{}` for a derived import change.
+  originPos     Int[]    @map("origin_pos")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([entityType, entityId, n])
+  @@map("catalog_feed")
+}
+
+// The import's generation (amendment A1 to contract v1; migration 20261201090600): ONE row, a
+// random token whose one writer is catalog_generation_bump() (the restore runbook). The
+// handshake's `generation` hashes it with this table's OID and the database timeline
+// (lib/catalogApi/handshake.ts). Never dropped and re-created: a new OID is a new generation.
+model CatalogGeneration {
+  one       Boolean  @id @default(true)
+  token     String   @db.Char(32)
+  changedAt DateTime @default(now()) @map("changed_at") @db.Timestamptz(6)
+  reason    String   @db.VarChar(255)
+
+  @@map("catalog_generation")
+}
+
+// ONE row (`one` = true, CHECK): the last number given out. Nothing is pruned in v1.
+model CatalogFeedCounter {
+  one         Boolean @id @default(true)
+  n           BigInt
+  prunedBelow BigInt  @default(0) @map("pruned_below")
+
+  @@map("catalog_feed_counter")
+}
+
+// A transaction's entries before COMMIT; the numbering deletes them.
+model CatalogFeedPending {
+  seq           BigInt                 @id @default(autoincrement())
+  txid          Unsupported("xid8")    @default(dbgenerated("pg_current_xact_id()"))
+  entityType    String                 @map("entity_type") @db.VarChar(8)
+  entityId      String                 @map("entity_id") @db.VarChar(21)
+  op            String                 @db.VarChar(16)
+  originKind    String                 @map("origin_kind") @db.VarChar(8)
+  originActor   String?                @map("origin_actor") @db.VarChar(8)
+  originSession String?                @map("origin_session") @db.VarChar(64)
+  originBatch   Int?                   @map("origin_batch")
+  originPos     Int[]                  @map("origin_pos")
+
+  @@index([txid, seq])
+  @@map("catalog_feed_pending")
+}
+
+// An entity's latest feed number, kept forever: its `lastChange`.
+model CatalogEntityLast {
+  entityType String @map("entity_type") @db.VarChar(8)
+  entityId   String @map("entity_id") @db.VarChar(21)
+  n          BigInt
+
+  @@id([entityType, entityId])
+  @@map("catalog_entity_last")
+}
+
+// Every purged id, with the number of its latest `delete` (0 = before the
+// journal). 🔒 Never deleted (DELETE and TRUNCATE raise): the import refuses to
+// create a purged id again (`purged`).
+model CatalogPurged {
+  entityType String   @map("entity_type") @db.VarChar(8)
+  entityId   String   @map("entity_id") @db.VarChar(21)
+  n          BigInt   @default(0)
+  purgedAt   DateTime @default(now()) @map("purged_at") @db.Timestamptz(6)
+
+  @@id([entityType, entityId])
+  @@map("catalog_purged")
 }
 
 

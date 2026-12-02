@@ -224,10 +224,10 @@ async function main() {
   // number that does. Do not shrink it to make the suite faster — that converts
   // a real assertion into a decorative one.
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
+    INSERT INTO producers (id, name, status, created_at, updated_at)
     SELECT 'p2seed' || lpad(g::text, 15, '0'),
            'P2TEST ' || substr(md5(g::text), 1, 10) || ' Estate',
-           'confirmed', '{}', now(), now()
+           'confirmed', now(), now()
       FROM generate_series(1, 30000) g
   `)
   // ⚠️ VACUUM, not just ANALYZE — and this took a while to pin down, so it is
@@ -307,8 +307,8 @@ async function main() {
     `the tuned threshold is 0.3 (got ${WORD_SIMILARITY_THRESHOLD})`)
 
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
-    VALUES ('p2thresh000000000000', 'P2TEST Chateau Margaux', 'confirmed', '{}', now(), now())
+    INSERT INTO producers (id, name, status, created_at, updated_at)
+    VALUES ('p2thresh000000000000', 'P2TEST Chateau Margaux', 'confirmed', now(), now())
   `)
   await prisma.$executeRawUnsafe('VACUUM ANALYZE producers')
   // These pins are the TRIGRAM matcher's (similarity, kept as similarProducers
@@ -335,8 +335,8 @@ async function main() {
   // QUERY side is folded by the database too. An unaccented query must find an
   // accented name, or the two normalization paths have drifted.
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
-    VALUES ('p2accent000000000000', 'P2TEST Châteauneuf Réserve', 'confirmed', '{}', now(), now())
+    INSERT INTO producers (id, name, status, created_at, updated_at)
+    VALUES ('p2accent000000000000', 'P2TEST Châteauneuf Réserve', 'confirmed', now(), now())
   `)
   const unaccented = await similarProducers('Chateauneuf Reserve')
   ok(unaccented.some(r => r.id === 'p2accent000000000000'),
@@ -361,10 +361,10 @@ async function main() {
   // That directly breaks findProducerByExactName and, more seriously, phase 5's
   // exact-match-only legacy backfill. Fixed in 20260725140000_catalog_fold_order.
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at) VALUES
-      ('p2fold00000000000001', 'P2TEST Cuvée № 5', 'provisional', '{}', now(), now()),
-      ('p2fold00000000000002', 'P2TEST Cuvee No 5', 'provisional', '{}', now(), now()),
-      ('p2fold00000000000003', 'P2TEST Toro Loco®', 'provisional', '{}', now(), now())`)
+    INSERT INTO producers (id, name, status, created_at, updated_at) VALUES
+      ('p2fold00000000000001', 'P2TEST Cuvée № 5', 'provisional', now(), now()),
+      ('p2fold00000000000002', 'P2TEST Cuvee No 5', 'provisional', now(), now()),
+      ('p2fold00000000000003', 'P2TEST Toro Loco®', 'provisional', now(), now())`)
   const folds = await prisma.$queryRawUnsafe(
     `SELECT id, name_folded FROM producers WHERE id LIKE 'p2fold%' ORDER BY id`)
   eq(folds[0].name_folded, folds[1].name_folded,
@@ -422,8 +422,8 @@ async function main() {
   // ligature must be findable by its spelled-out form, since that is what a
   // curator or an import would actually type.
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
-    VALUES ('p2lig00000000000001', 'P2TEST Weingut Straß', 'provisional', '{}', now(), now())`)
+    INSERT INTO producers (id, name, status, created_at, updated_at)
+    VALUES ('p2lig00000000000001', 'P2TEST Weingut Straß', 'provisional', now(), now())`)
   const ligHits = await findProducerByExactName('P2TEST Weingut Strass')
   ok(ligHits.some(r => r.id === 'p2lig00000000000001'),
     'a ligature-spelled producer is found by its expanded spelling (ß matches ss)')
@@ -658,12 +658,18 @@ async function main() {
   // timeout is explicit.
   await prisma.$transaction(async (tx) => {
     await tx.$executeRawUnsafe(`
-      INSERT INTO wine_products (id, name, category, scope, status, grapes, curator_locked, created_at, updated_at)
+      INSERT INTO wine_products (id, name, category, scope, status, grapes, created_at, updated_at)
       SELECT 'p2pseed' || lpad(g::text, 14, '0'),
              CASE WHEN g % 2 = 0 THEN 'P2TEST Reserve Rouge ' || substr(md5(g::text), 1, 8)
                   ELSE 'P2TEST Cuvee ' || substr(md5((g * 7)::text), 1, 10) END,
-             'wine', 'shared', 'confirmed', '{}', '{}', now(), now()
+             'wine', 'shared', 'confirmed', '{}', now(), now()
         FROM generate_series(1, 30000) g`)
+    // ⚠️ ANALYZE between the two loads: the change journal's trigger on product_producers joins
+    // wine_products with a plan cached per connection, made when this suite's earlier writes saw the
+    // table nearly empty; reused for 30,000 links it seq-scans the table once per link (48 s locally,
+    // over the 60 s limit on a CI runner). ANALYZE refreshes the statistics and drops that plan.
+    // Only a bulk load into a freshly emptied catalogue meets it (prisma/CLAUDE.md § change journal).
+    await tx.$executeRawUnsafe('ANALYZE wine_products')
     await tx.$executeRawUnsafe(`
       INSERT INTO product_producers (product_id, producer_id, role, created_at)
       SELECT 'p2pseed' || lpad(g::text, 14, '0'), 'p2seed' || lpad(g::text, 15, '0'), 'lead', now()
@@ -827,12 +833,12 @@ async function main() {
   // without a pointer is refused by producers_linked_pointer_check) while the
   // rejected row must NOT — the same CHECK is bidirectional.
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, links_to, curator_locked, created_at, updated_at)
-    VALUES ('p2tomb00000000000000', 'P2TEST Survivor Estate Dup', 'linked', '${survivor.id}', '{}', now(), now())
+    INSERT INTO producers (id, name, status, links_to, created_at, updated_at)
+    VALUES ('p2tomb00000000000000', 'P2TEST Survivor Estate Dup', 'linked', '${survivor.id}', now(), now())
   `)
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
-    VALUES ('p2rej000000000000000', 'P2TEST Survivor Estate Junk', 'rejected', '{}', now(), now())
+    INSERT INTO producers (id, name, status, created_at, updated_at)
+    VALUES ('p2rej000000000000000', 'P2TEST Survivor Estate Junk', 'rejected', now(), now())
   `)
   await prisma.$executeRawUnsafe('ANALYZE producers')
   await reindex()
@@ -857,8 +863,8 @@ async function main() {
   // untested.
   const archivedId = 'p2arch00000000000000'
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
-    VALUES ('${archivedId}', 'P2TEST Survivor Estate Archived', 'archived', '{}', now(), now())
+    INSERT INTO producers (id, name, status, created_at, updated_at)
+    VALUES ('${archivedId}', 'P2TEST Survivor Estate Archived', 'archived', now(), now())
   `)
   await prisma.$executeRawUnsafe('VACUUM ANALYZE producers')
   await reindex()
@@ -1016,8 +1022,8 @@ async function main() {
   // real catalogue the producer named exactly "Tenuta" was never offered (184
   // names contain it). 200 names here contain the query; one IS it.
   await prisma.$executeRawUnsafe(`
-    INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
-    SELECT 'p2tie' || lpad(g::text, 6, '0'), 'P2TEST Tenutaq Cellar ' || g, 'confirmed', '{}', now(), now()
+    INSERT INTO producers (id, name, status, created_at, updated_at)
+    SELECT 'p2tie' || lpad(g::text, 6, '0'), 'P2TEST Tenutaq Cellar ' || g, 'confirmed', now(), now()
       FROM generate_series(1, 200) g`)
   const tenutaExact = await createProducer({ name: 'P2TEST Tenutaq' }, TEST_USER)
   await reindex()
@@ -1131,8 +1137,8 @@ async function main() {
   await rejects(
     'a product insert omitting scope is rejected by NOT NULL',
     () => prisma.$executeRawUnsafe(`
-      INSERT INTO wine_products (id, name, category, status, grapes, curator_locked, created_at, updated_at)
-      VALUES ('p2noscope00000000000', 'P2TEST No Scope', 'wine', 'provisional', '{}', '{}', now(), now())
+      INSERT INTO wine_products (id, name, category, status, grapes, created_at, updated_at)
+      VALUES ('p2noscope00000000000', 'P2TEST No Scope', 'wine', 'provisional', '{}', now(), now())
     `),
     'scope',
   )
@@ -1144,8 +1150,8 @@ async function main() {
   // axis must not leak through a public query.
   await prisma.$transaction(async tx => {
     await tx.$executeRawUnsafe(`
-      INSERT INTO wine_products (id, name, category, scope, status, grapes, curator_locked, created_at, updated_at)
-      VALUES ('p2owned00000000000000'::varchar(21), 'P2TEST Grand Vin Owned', 'wine', 'owned', 'confirmed', '{}', '{}', now(), now())
+      INSERT INTO wine_products (id, name, category, scope, status, grapes, created_at, updated_at)
+      VALUES ('p2owned00000000000000'::varchar(21), 'P2TEST Grand Vin Owned', 'wine', 'owned', 'confirmed', '{}', now(), now())
     `)
     await tx.$executeRawUnsafe(`
       INSERT INTO product_producers (product_id, producer_id, role, created_at)
@@ -1346,8 +1352,8 @@ async function main() {
   // the constraint's STRENGTH directly against the catalog.
   await rejects('a second NV row collides on a NULL year (NULLS NOT DISTINCT is in force)',
     () => prisma.$executeRawUnsafe(`
-      INSERT INTO wine_vintages (id, product_id, year, status, curator_locked, created_at, updated_at)
-      VALUES ('p2nvdup00000000000000'::varchar(21), '${prod.id}', NULL, 'provisional', '{}', now(), now())`),
+      INSERT INTO wine_vintages (id, product_id, year, status, created_at, updated_at)
+      VALUES ('p2nvdup00000000000000'::varchar(21), '${prod.id}', NULL, 'provisional', now(), now())`),
     'wine_vintages_product_year_key')
   // The constraint object itself, by name and by strength. Asserted separately
   // because a name alone proves nothing about strength — a regression could
@@ -1446,8 +1452,8 @@ async function main() {
   // And the DATABASE rejects it too — the boundary check is not the only guard.
   await rejects('a blank name is ALSO rejected by the database CHECK',
     () => prisma.$executeRawUnsafe(`
-      INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
-      VALUES ('p2blank00000000000000'::varchar(21), '  ', 'provisional', '{}', now(), now())`),
+      INSERT INTO producers (id, name, status, created_at, updated_at)
+      VALUES ('p2blank00000000000000'::varchar(21), '  ', 'provisional', now(), now())`),
     'producers_name_not_blank_check')
   // Paired accept: a name that merely CONTAINS spaces is fine.
   await accepts('a normal name with spaces is accepted',

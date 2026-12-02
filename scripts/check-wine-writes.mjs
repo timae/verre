@@ -42,9 +42,11 @@ const EXPECTED = {
   // (strict copy), renumber, insertOccurrence (insert + two slot moves),
   // relinkOccurrence (a re-link's snapshot) and editOccurrenceNotes (the
   // bottle's own fields; both also the standalone check-in edit's, no
-  // moment), the projection script (KEYS: the line-up). Every moment caller
+  // moment), refreshSnapshots (the catalogue import's bottles follow: copied
+  // details only, its caller bumps EVERY moment holding one of them, build plan
+  // § 7.3), the projection script (KEYS: the line-up). Every moment caller
   // bumps (the contract's row lock, `bumpLineup`) or stamps 1.
-  'lib/occurrences.ts': 9,
+  'lib/occurrences.ts': 10,
   // mutateWines (the Redis-only moment's authority: no record, no revision);
   // reassignProvenance (provenance on the row, inside the reassign contract,
   // which bumps).

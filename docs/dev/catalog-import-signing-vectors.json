@@ -1,0 +1,209 @@
+{
+  "contract": "v1",
+  "about": "Signing test vectors for the catalogue API (contract v1 § 2). TEST keys only: never configured anywhere.",
+  "rules": [
+    "canonical = METHOD \\n host (the Host header as sent, lower-cased) \\n path and query exactly as sent \\n key id \\n timestamp \\n content sha256 hex; UTF-8; no trailing newline",
+    "signature = lowercase hex HMAC-SHA256(key, canonical), the key being the 32 bytes its 64 hex characters encode",
+    "headers: X-Catalog-Key-Id, X-Catalog-Timestamp, X-Catalog-Content-SHA256, X-Catalog-Signature",
+    "a target or host with a byte outside 0x21..0x7E, a target not starting with /, or zero or several Host headers never verifies"
+  ],
+  "keys": [
+    {
+      "id": "vector-pull-1",
+      "secretHex": "c0cd61ed73769f2f34da84b8b71cdf8d152f39f1d6e8ae8ff273f925c0bc133c"
+    },
+    {
+      "id": "vector-import-1",
+      "secretHex": "b74d4966cb9af44e4b6e19cabd263412145975cefd6b6ecccb95900388ca941f"
+    }
+  ],
+  "vectors": [
+    {
+      "name": "handshake",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/handshake",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/handshake\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "c66dc738a95e8957ac30bf3ad500d5109564af0e0cc4fe43c4555cece2a69507",
+      "note": "empty body: the hash of the empty string"
+    },
+    {
+      "name": "host-case-and-port",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "Verre.Example:8443",
+      "target": "/api/catalog/v1/handshake",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example:8443\n/api/catalog/v1/handshake\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "4dcfc37d764fb8e13da502cda4660ade772381f3604d0176889fefdc0284ec79",
+      "note": "the Host header as sent, lower-cased; the port stays"
+    },
+    {
+      "name": "feed",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/feed?after=48170&limit=1000",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/feed?after=48170&limit=1000\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "dca5520557c508488284a0bae31f54dd31b988dcc2aacefa9cc9e99c83eaa24d"
+    },
+    {
+      "name": "feed-query-order",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/feed?limit=1000&after=48170",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/feed?limit=1000&after=48170\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "be118f40288e2999b675cca8aafd663bec439df11916cd96802a95bb54fe515a",
+      "note": "another query order is another target: its own signature"
+    },
+    {
+      "name": "purged-no-query",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/purged",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/purged\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "9cd8e0913ada901a400385a0cc9cd863be702b977b25879ead16ca118d55fc99"
+    },
+    {
+      "name": "purged-bare-question-mark",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/purged?",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/purged?\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "85db2ba615a0976fb249dfae94da1c6346188e5ea87627cc88713f382bc38838",
+      "note": "a bare ? is part of the target: it never verifies as the target without it"
+    },
+    {
+      "name": "entities-ids",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/entities?type=wine&ids=V1StGXR8_Z5jdHi6B-myT,4f90d13a42AbCdEfGhIjK",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/entities?type=wine&ids=V1StGXR8_Z5jdHi6B-myT,4f90d13a42AbCdEfGhIjK\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "b19b79d927a7a9984670479ebc5ef27a62f9ff309ddf040025dcaa7162f1c62f"
+    },
+    {
+      "name": "entities-ids-escaped-upper",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/entities?type=wine&ids=V1StGXR8_Z5jdHi6B-myT%2C4f90d13a42AbCdEfGhIjK",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/entities?type=wine&ids=V1StGXR8_Z5jdHi6B-myT%2C4f90d13a42AbCdEfGhIjK\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "617d88e4d7d17ccf843a7ac59ee54bb61cb741dbf8c673d1ed6c619bdc35b136",
+      "note": "escapes are signed as sent: %2C, %2c and a plain comma are three targets"
+    },
+    {
+      "name": "entities-ids-escaped-lower",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/entities?type=wine&ids=V1StGXR8_Z5jdHi6B-myT%2c4f90d13a42AbCdEfGhIjK",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/entities?type=wine&ids=V1StGXR8_Z5jdHi6B-myT%2c4f90d13a42AbCdEfGhIjK\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "564a335ee47ae4ebfec47ca5adeec05c145dc9a06785e796ba41c1d671cfa127"
+    },
+    {
+      "name": "entities-partition-page",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/entities?type=year&partition=A&after=A0000000000000000000z&limit=1000",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/entities?type=year&partition=A&after=A0000000000000000000z&limit=1000\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "7e3c28fd38ddf7f48ecdd6c6571883094c725caed6ef9797120d43a24866c5ff"
+    },
+    {
+      "name": "feed-duplicate-key",
+      "keyId": "vector-pull-1",
+      "method": "GET",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/feed?after=1&after=2",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET\nverre.example\n/api/catalog/v1/feed?after=1&after=2\nvector-pull-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "039fe46c7abaefafcd96d053d495d26d367b442d2a0f28a582f1f71a5213cafb",
+      "note": "signed as sent; the server then refuses the query (400 malformed)"
+    },
+    {
+      "name": "open-session",
+      "keyId": "vector-import-1",
+      "method": "POST",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/import/sessions",
+      "timestamp": "1764590400",
+      "body": "{\"session\":\"d-2026-12-04-a\",\"contract\":\"v1\",\"foldIdentity\":\"fold1:48ee6fc91dbd9146a23585dd65b65fc4\",\"schemaFingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"dryRun\":false,\"large\":false,\"expected\":{\"batches\":1,\"rows\":1,\"ops\":{\"upsert\":1,\"merge\":0,\"unmerge\":0,\"retire\":0,\"unretire\":0,\"close\":0}}}",
+      "contentSha256": "7b4bc46cbcb158500a14ae5157e4bf65e4f031a9736d1e15194a95354cee4c70",
+      "canonical": "POST\nverre.example\n/api/catalog/v1/import/sessions\nvector-import-1\n1764590400\n7b4bc46cbcb158500a14ae5157e4bf65e4f031a9736d1e15194a95354cee4c70",
+      "signature": "9a65a88198286aa3ec4a646bc251a46efb543364de8afab7314700c3412b187c"
+    },
+    {
+      "name": "batch-utf8-body",
+      "keyId": "vector-import-1",
+      "method": "PUT",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/import/sessions/d-2026-12-04-a/batches/1",
+      "timestamp": "1764590400",
+      "body": "{\"rows\":[{\"op\":\"upsert\",\"type\":\"producer\",\"id\":\"V1StGXR8_Z5jdHi6B-myT\",\"seen\":0,\"name\":\"Château Grüner № 5\"}]}",
+      "contentSha256": "e94f76aa0de832095344b9044e6bf7e117d74396d8cdf44c9d743b81b1b4eb81",
+      "canonical": "PUT\nverre.example\n/api/catalog/v1/import/sessions/d-2026-12-04-a/batches/1\nvector-import-1\n1764590400\ne94f76aa0de832095344b9044e6bf7e117d74396d8cdf44c9d743b81b1b4eb81",
+      "signature": "475e6d0c263221c49ded12d14f8aba5143083520eea55507a7ac93e607fea241",
+      "note": "the body hash is over the UTF-8 bytes sent"
+    },
+    {
+      "name": "finalize",
+      "keyId": "vector-import-1",
+      "method": "POST",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/import/sessions/d-2026-12-04-a/finalize",
+      "timestamp": "1764590400",
+      "body": "{\"expected\":{\"batches\":1,\"rows\":1,\"ops\":{\"upsert\":1,\"merge\":0,\"unmerge\":0,\"retire\":0,\"unretire\":0,\"close\":0}}}",
+      "contentSha256": "c215aaa18098ec6c9998b065863831c5cb0b39317e7920d6047f03c5d2adc3f4",
+      "canonical": "POST\nverre.example\n/api/catalog/v1/import/sessions/d-2026-12-04-a/finalize\nvector-import-1\n1764590400\nc215aaa18098ec6c9998b065863831c5cb0b39317e7920d6047f03c5d2adc3f4",
+      "signature": "7b9c576de944aa16711a2b4a7d3d68cbb30878305a6d6e9998c11f7ebcd1de43"
+    },
+    {
+      "name": "abandon-empty-body",
+      "keyId": "vector-import-1",
+      "method": "POST",
+      "host": "verre.example",
+      "target": "/api/catalog/v1/import/sessions/d-2026-12-04-a/abandon",
+      "timestamp": "1764590400",
+      "body": "",
+      "contentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "POST\nverre.example\n/api/catalog/v1/import/sessions/d-2026-12-04-a/abandon\nvector-import-1\n1764590400\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "33d20eb1eb2ebb9446ec12723084a9517ed5135b685682c349424130cdd12b72"
+    }
+  ]
+}

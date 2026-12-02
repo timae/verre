@@ -46,7 +46,7 @@ export async function GET(req: NextRequest, { params }: Ctx) {
   const served = await servedLineup(c, opened, identity)
   if (served instanceof NextResponse) return served
   const identities = await redis.hGetAll(k.identities(c))
-  const wines = await buildWinesView(c, served.meta, served.identity, identities, served.wines)
+  const wines = await buildWinesView(c, served.meta, served.identity, identities, served.wines, { mode: served.mode })
   return NextResponse.json(
     wines,
     // Response varies per viewer (blind redaction, the isMine flag). Force

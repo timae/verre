@@ -503,6 +503,15 @@ async function merges() {
   check('(8g) the wine and its year merged together: the pick stores the survivor pair', g.status === 200 && rowG?.product_id === ws.productId && rowG?.vintage_id === ws.vintageId, [g.status, rowG])
   const report = await prisma.$queryRaw<{ entity_id: string }[]>`SELECT entity_id FROM catalog_review_items WHERE reason = 'user-abv' AND entity_id IN (${wl.vintageId}, ${ws.vintageId})`
   check('(8g) …and its alcohol report lands on the EFFECTIVE year', report.length === 1 && report[0].entity_id === ws.vintageId, report)
+  // Contract § 5.3: a bottle linked while a merge stands is linked to the SURVIVOR. The year
+  // unmerged on its own while its wine stays merged is a live year of the loser: picking it
+  // (by the loser or the survivor) would store the loser's pair, which an unmerge carries back.
+  await prisma.$executeRaw`UPDATE wine_vintages SET status = 'confirmed', links_to = NULL WHERE id = ${wl.vintageId}`
+  await denied('(8g) the year unmerged alone, its wine still merged: picking it by the loser → the generic denial', pick(wl))
+  await denied('(8g) …and by the survivor → the generic denial', { productId: ws.productId, vintageId: wl.vintageId })
+  const idg2 = nanoid()
+  const g2 = await postWine(s.code, as(H), { id: idg2, ...pick(ws) })
+  check('(8g) …while the survivor\'s own pair is still picked', g2.status === 200 && (await rowOf(idg2))?.vintage_id === ws.vintageId, g2.status)
   // A wine alias whose survivor was retired since.
   const al = await mintEntry({ producer: `${TAG} Alias Producer`, name: `${TAG} Alias Wine`, colour: 'red' })
   const ar = await mintEntry({ producer: `${TAG} Alias Retired Producer`, name: `${TAG} Alias Retired`, colour: 'red' })
@@ -820,7 +829,9 @@ async function reviewFixes() {
   const U = await mkUser('Promoter')
   await enter(pg.code, as(U), 'Promoter')
   const pr = await rowOf(pid)
-  check('(14h) promotion: an entry changed since the pick keeps the bottle\'s token and its derived pair together (white, not sparkling)', pr?.style === 'white' && pr?.colour === 'white' && pr?.sparkling === false, pr)
+  // Guest moments are always current (catalogue import plan § 7.5, ruled): promotion copies the
+  // entry as it is NOW (refreshSnapshots), the token derived from the pair it writes.
+  check('(14h) promotion: an entry changed since the pick is copied as it is now, its token and pair together (sparkling white)', pr?.style === 'spark' && pr?.colour === 'white' && pr?.sparkling === true, pr)
 }
 
 // ── § 15 Merges on every read, "had a sip" edges ────────────────────────────
@@ -1048,7 +1059,7 @@ async function abvReports() {
   check('(19d) a year with a delivered alcohol: 200, no report, the delivered value on the bottle',
     r3.status === 200 && (await reports(filled.vintageId!)).length === 0 && (await vintageAbv(filled.vintageId!)) === '13.00' && (await rowOf(id3))?.abv === '13.00', [r3.status, await rowOf(id3)])
 
-  await prisma.$executeRaw`UPDATE catalog_review_items SET resolved_at = now(), resolved_by = ${H.id} WHERE entity_id = ${e.vintageId} AND reason = 'user-abv'`
+  await prisma.$executeRaw`UPDATE catalog_review_items SET resolved_at = now(), resolved_by = ${H.id}, resolution = 'staff' WHERE entity_id = ${e.vintageId} AND reason = 'user-abv'`
   const afterResolve = (await yearsOf(O, e.productId)).find(v => v.id === e.vintageId)?.abv
   const id4 = nanoid()
   const r4 = await postWine(s.code, as(O), { id: id4, ...pick(e), abv: 14 })

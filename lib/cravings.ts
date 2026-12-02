@@ -41,6 +41,7 @@
 import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { takeCatalogGate, assertCatalogGate } from '@/lib/catalogLock'
+import { clip } from '@/lib/textSafe'
 import { cravingSessionIdSql, hiddenSql, redactedSql, type Viewer } from '@/lib/outsideView'
 import {
   effectiveProductSql, effectiveVintageSql, entryKey, linkableLink, loadEntries, productAliasesSql, snapshotFromEntry, tombstoneMapSql,
@@ -242,8 +243,8 @@ async function insertCraving(tx: Tx, userId: number, b: Bottle, o: { source: str
   const snap = e ? snapshotFromEntry(e) : null
   const rows = await tx.$queryRaw<{ id: number }[]>`
     INSERT INTO bookmarks (user_id, wine_id, product_id, vintage_id, name, producer, vintage, source_session_id, source_item_id, from_post, saved_at)
-    VALUES (${userId}, ${o.source}, ${link.productId}, ${link.vintageId}, ${snap ? snap.name.slice(0, 255) : null},
-            ${snap ? snap.producer.slice(0, 255) : null}, ${snap?.vintage ? snap.vintage.slice(0, 4) : null}, ${b.sessionId}, ${o.itemId},
+    VALUES (${userId}, ${o.source}, ${link.productId}, ${link.vintageId}, ${snap ? clip(snap.name, 255) : null},
+            ${snap ? clip(snap.producer, 255) : null}, ${snap?.vintage ? clip(snap.vintage, 4) : null}, ${b.sessionId}, ${o.itemId},
             ${o.fromPost}, ${o.at ?? new Date()})
     ON CONFLICT DO NOTHING RETURNING id`
   return rows[0]?.id ?? null
@@ -419,8 +420,8 @@ export async function maturedSavesToCravings(tx: Tx, wineIds: string[], moments:
     const snap = en ? snapshotFromEntry(en) : null
     await tx.$executeRaw`
       INSERT INTO bookmarks (user_id, wine_id, product_id, vintage_id, name, producer, vintage, source_session_id, source_item_id, from_post, saved_at)
-      VALUES (${m.user_id}, ${m.wine_id}, NULL, NULL, ${snap ? snap.name.slice(0, 255) : null}, ${snap ? snap.producer.slice(0, 255) : null},
-              ${snap?.vintage ? snap.vintage.slice(0, 4) : null}, ${m.sid}, ${m.item_id}, ${m.from_post}, ${m.saved_at})`
+      VALUES (${m.user_id}, ${m.wine_id}, NULL, NULL, ${snap ? clip(snap.name, 255) : null}, ${snap ? clip(snap.producer, 255) : null},
+              ${snap?.vintage ? clip(snap.vintage, 4) : null}, ${m.sid}, ${m.item_id}, ${m.from_post}, ${m.saved_at})`
     await tx.$executeRaw`DELETE FROM blind_saves WHERE id = ${m.id}`
   }
   return true
@@ -452,10 +453,40 @@ export async function afterRelink(tx: Tx, wineId: string): Promise<void> {
     if (others.length) await tx.$executeRaw`DELETE FROM bookmarks WHERE id = ANY(${others.map(o => o.id)}::int[])`
     await tx.$executeRaw`
       UPDATE bookmarks SET product_id = ${link.productId}, vintage_id = ${link.vintageId},
-             name = ${snap ? snap.name.slice(0, 255) : null}, producer = ${snap ? snap.producer.slice(0, 255) : null},
-             vintage = ${snap?.vintage ? snap.vintage.slice(0, 4) : null}
+             name = ${snap ? clip(snap.name, 255) : null}, producer = ${snap ? clip(snap.producer, 255) : null},
+             vintage = ${snap?.vintage ? clip(snap.vintage, 4) : null}
        WHERE id = ${m.id}`
   }
+}
+
+// The catalogue changed under these saves (the catalogue import, build plan § 7.3): each
+// craving's label (name, producer, year text) from its entry as it NOW resolves: its own link,
+// or for a legacy craving without one, its source bottle's link. A link that no longer resolves
+// keeps its label. The stored link ids are never written here.
+export async function refreshCravingLabels(tx: Tx, ids: number[]): Promise<number> {
+  assertCatalogGate(tx, 'refreshCravingLabels')
+  if (!ids.length) return 0
+  const rows = await tx.$queryRaw<{ id: number; product_id: string | null; vintage_id: string | null }[]>`
+    SELECT b.id, COALESCE(b.product_id, w.product_id) AS product_id,
+           CASE WHEN b.product_id IS NOT NULL THEN b.vintage_id ELSE w.vintage_id END AS vintage_id
+      FROM bookmarks b LEFT JOIN wines w ON w.id = b.wine_id
+     WHERE b.id = ANY(${ids}::int[]) ORDER BY b.id`
+  const linked = rows.filter((r): r is typeof r & { product_id: string } => r.product_id !== null)
+  const entries = await loadEntries(linked.map(r => ({ productId: r.product_id, vintageId: r.vintage_id })), tx)
+  const values = linked.flatMap((r) => {
+    const e = entries.get(entryKey(r.product_id, r.vintage_id))
+    if (!e) return []
+    const snap = snapshotFromEntry(e)
+    return [Prisma.sql`(${r.id}::int, ${clip(snap.name, 255)}::text, ${clip(snap.producer, 255)}::text, ${snap.vintage ? clip(snap.vintage, 4) : null}::text)`]
+  })
+  let changed = 0
+  for (let i = 0; i < values.length; i += 1000) {
+    changed += await tx.$executeRaw`
+      UPDATE bookmarks b SET name = v.name, producer = v.producer, vintage = v.vintage
+        FROM (VALUES ${Prisma.join(values.slice(i, i + 1000))}) AS v(id, name, producer, vintage)
+       WHERE b.id = v.id AND (b.name, b.producer, b.vintage) IS DISTINCT FROM (v.name, v.producer, v.vintage)`
+  }
+  return changed
 }
 
 // The per-viewer `saved` flag of a line-up or a feed page (§ 5): a row hidden
