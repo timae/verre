@@ -29,12 +29,13 @@ export class ImportBusy extends Error {}
 const REAL_RETENTION = '180 days'
 const DRY_RETENTION = '30 days'
 const EXPIRY = '7 days'
+const MISSING_LISTED = 1000
 const ADMISSION_TX = { timeout: 15_000, maxWait: 2_000, isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }
 const BATCH_TX = { timeout: 45_000, maxWait: 2_000, isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }
 
 type SessionRow = {
   id: string; dry_run: boolean; large: boolean; expected: Expected; open_sha: string; key_id: string
-  pin_contract: string; pin_fold: string; pin_fingerprint: string; opened_at: Date; last_sealed_at: Date | null
+  pin_contract: string; pin_fold: string; pin_fingerprint: string; pin_generation: string; opened_at: Date; last_sealed_at: Date | null
   state: 'open' | 'closed' | 'abandoned'; close_action: string | null; close_sha: string | null; closed_at: Date | null
   result: unknown; expired: boolean; expires_at: Date
 }
@@ -44,7 +45,7 @@ type SlotRow = {
 
 async function readSession(db: Tx | typeof prisma, id: string, lock = false): Promise<SessionRow | null> {
   const rows = await db.$queryRaw<SessionRow[]>`
-    SELECT s.id, s.dry_run, s.large, s.expected, s.open_sha, s.key_id, s.pin_contract, s.pin_fold, s.pin_fingerprint,
+    SELECT s.id, s.dry_run, s.large, s.expected, s.open_sha, s.key_id, s.pin_contract, s.pin_fold, s.pin_fingerprint, s.pin_generation,
            s.opened_at, s.last_sealed_at, s.state, s.close_action, s.close_sha, s.closed_at, s.result,
            greatest(s.opened_at, coalesce(s.last_sealed_at, s.opened_at)) + ${EXPIRY}::interval AS expires_at,
            (s.state = 'open' AND greatest(s.opened_at, coalesce(s.last_sealed_at, s.opened_at)) + ${EXPIRY}::interval <= now()) AS expired
@@ -64,18 +65,21 @@ const effectiveState = (s: SessionRow) => (s.state === 'open' && s.expired ? 'ab
 function sessionAnswer(s: SessionRow) {
   return {
     session: s.id, dryRun: s.dry_run, large: s.large, expected: s.expected,
-    contract: s.pin_contract, foldIdentity: s.pin_fold, schemaFingerprint: s.pin_fingerprint,
+    contract: s.pin_contract, foldIdentity: s.pin_fold, schemaFingerprint: s.pin_fingerprint, generation: s.pin_generation,
     state: effectiveState(s), openedAt: s.opened_at.toISOString(),
   }
 }
 
 function mismatch(live: Handshake): ApiRefusal {
-  return new ApiRefusal('handshake_mismatch', { extra: { live: { contract: live.contract, foldIdentity: live.foldIdentity, schemaFingerprint: live.schemaFingerprint } } })
+  return new ApiRefusal('handshake_mismatch', { extra: { live: { contract: live.contract, foldIdentity: live.foldIdentity, schemaFingerprint: live.schemaFingerprint, generation: live.generation } } })
 }
 
-// The session's pins against the live values, and the hold (plan § 4): either → mismatch.
+// The session's four pins against the live values, and the hold (plan § 4): either → mismatch.
+// The generation too (amendment A1): a session opened before a restore or a rewind takes no
+// further batch and no finalize.
 function checkPins(s: SessionRow, live: Handshake): void {
-  if (importHoldActive() || s.pin_contract !== live.contract || s.pin_fold !== live.foldIdentity || s.pin_fingerprint !== live.schemaFingerprint) {
+  if (importHoldActive() || s.pin_contract !== live.contract || s.pin_fold !== live.foldIdentity || s.pin_fingerprint !== live.schemaFingerprint
+    || s.pin_generation !== live.generation) {
     throw mismatch(live)
   }
 }
@@ -145,7 +149,8 @@ export async function openSession(auth: Authenticated): Promise<Record<string, u
   const unusable = async (db: Tx | typeof prisma, live: Handshake) => {
     const reserved = await db.$queryRaw<{ id: string }[]>`SELECT id FROM catalog_import_reserved_ids WHERE id = ${body.session}`
     if (reserved.length) throw new ApiRefusal('session_conflict')
-    if (importHoldActive() || body.contract !== live.contract || body.foldIdentity !== live.foldIdentity || body.schemaFingerprint !== live.schemaFingerprint) {
+    if (importHoldActive() || body.contract !== live.contract || body.foldIdentity !== live.foldIdentity || body.schemaFingerprint !== live.schemaFingerprint
+      || body.generation !== live.generation) {
       throw mismatch(live)
     }
   }
@@ -165,9 +170,9 @@ export async function openSession(auth: Authenticated): Promise<Record<string, u
     }
     if (body.expected.rows > LARGE_ROWS && !body.large) throw new ApiRefusal('large_undeclared')
     await tx.$executeRaw`INSERT INTO catalog_import_sessions
-        (id, dry_run, large, expected, open_sha, key_id, pin_contract, pin_fold, pin_fingerprint)
+        (id, dry_run, large, expected, open_sha, key_id, pin_contract, pin_fold, pin_fingerprint, pin_generation)
       VALUES (${body.session}, ${body.dryRun}, ${body.large}, ${JSON.stringify(body.expected)}::jsonb, ${openSha}, ${auth.key.id},
-              ${live.contract}, ${live.foldIdentity}, ${live.schemaFingerprint})`
+              ${live.contract}, ${live.foldIdentity}, ${live.schemaFingerprint}, ${live.generation})`
     return sessionAnswer((await readSession(tx, body.session))!)
   })
 }
@@ -374,12 +379,16 @@ export async function finalizeSession(auth: Authenticated, sessionId: string): P
     if (!sameExpected(expected, cur.expected)) throw new ApiRefusal('session_shape')
     const t = await sealedTotals(tx, cur.id)
     const have = new Set(t.slots.map(x => x.n))
+    // The first 1,000 missing numbers, and whether more are missing (interpretation 15: the
+    // data side's § 5.5). expected.batches is at most 100,000, so the count is a short loop.
     const missing: number[] = []
-    for (let i = 1; i <= cur.expected.batches && missing.length < 1000; i++) if (!have.has(i)) missing.push(i)
+    let missingCount = 0
+    for (let i = 1; i <= cur.expected.batches; i++) if (!have.has(i) && ++missingCount <= MISSING_LISTED) missing.push(i)
     const opsOff = OPS.filter(op => t.ops[op] !== cur.expected.ops[op])
     if (missing.length || t.rows !== cur.expected.rows || opsOff.length) {
       throw new ApiRefusal('incomplete', { extra: {
         missingBatches: missing,
+        missingBatchesTruncated: missingCount > MISSING_LISTED,
         rows: { expected: cur.expected.rows, sealed: t.rows },
         ops: Object.fromEntries(opsOff.map(op => [op, { expected: cur.expected.ops[op], sealed: t.ops[op] }])),
       } })

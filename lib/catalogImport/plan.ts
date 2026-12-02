@@ -379,7 +379,29 @@ function round(rows: Record<string, unknown>[], state: State, forced: Map<number
   // A forced row is refused and so never raises a late error again; the guard only keeps a
   // future check that broke that rule from looping.
   if (!r.late.size || [...r.late.keys()].every(pos => forced.has(pos))) return { result: r.result, done: true }
+  // A row found `blocked` by a LATER refused row (one that would have made its check pass): that
+  // later row is frozen with the errors it has now, and so is every row it depends on in turn
+  // (along its own `blocked` entries), so each keeps its reason in every later round and is never
+  // blocked back. A later round could otherwise erase a reason that depended on the waiting row
+  // (unmerge Y, unmerge Y again, merge Y back: the second unmerge is wrong only while the first
+  // applies), and a lifecycle row on a tainted entity skips its own checks altogether.
+  // Every late `blocked` entry, in either direction, freezes its blocker's chain: a row not yet
+  // forced is frozen with its errors of this round (as collected, before the ACK's cap); a row
+  // already forced is followed through its saved errors.
+  const byPos = new Map<number, RowError[]>()
+  for (const e of r.all) { const l = byPos.get(e.pos); if (l) l.push(e); else byPos.set(e.pos, [e]) }
   for (const [pos, errs] of r.late) forced.set(pos, errs)
+  const visited = new Set<number>()
+  const todo: number[] = []
+  for (const errs of r.late.values()) for (const e of errs) if (e.code === 'blocked' && e.blockedBy !== undefined) todo.push(e.blockedBy)
+  while (todo.length) {
+    const x = todo.pop()!
+    if (visited.has(x)) continue
+    visited.add(x)
+    let own = forced.get(x)
+    if (!own) { own = byPos.get(x); if (!own) continue; forced.set(x, own) }
+    for (const e of own) if (e.code === 'blocked' && e.blockedBy !== undefined) todo.push(e.blockedBy)
+  }
   return { result: r.result, done: false }
 }
 
@@ -441,7 +463,8 @@ function pruneLate(late: Map<number, RowError[]>): number {
   return kept
 }
 
-function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<number, RowError[]>): { result: PlanResult; late: Map<number, RowError[]> } {
+// `all`: every error collected, before the ACK's cap (round() freezes from it).
+function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<number, RowError[]>): { result: PlanResult; late: Map<number, RowError[]>; all: RowError[] } {
   const w: Working = { producers: new Map(state.producers), wines: new Map(state.wines), years: new Map(state.years) }
   const reports = new Map([...state.reports].map(([id, r]) => [id, { ...r }]))
   const priors = new Map([...state.priors].map(([k, p]) => [k, { ...p }]))
@@ -462,6 +485,9 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
   // merged by this batch and still merged (`<type>:<id>` → the latest merge row).
   const changedAt = new Map<string, number[]>()
   const mergedAt = new Map<string, number>()
+  // The years this batch unmerged (`<id>` → the latest such row): a year made live under a wine
+  // that stays merged away is refused at batch end.
+  const unmergedAt = new Map<string, number>()
   const touched = { producers: new Set<string>(), wines: new Set<string>(), years: new Set<string>() }
   const changed = (k: string, pos: number) => changedAt.set(k, [...(changedAt.get(k) ?? []), pos])
   const mapOf = (t: CatType): Map<string, Entity> => (t === 'producer' ? w.producers : t === 'wine' ? w.wines : w.years) as Map<string, Entity>
@@ -540,7 +566,13 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
       let blocker: number | undefined
       if (!late) for (const d of deps) { const b = taint.get(d); if (b !== undefined && (blocker === undefined || b < blocker)) blocker = b }
       if (blocker !== undefined) err('blocked', null, `depends on the refused row at position ${blocker}`, { blockedBy: blocker })
-      if (late) errs.push(...late)
+      // A forced row's errors, each once: a row frozen with its own errors (round(), above) finds
+      // most of them again when its checks run (only those are compared; a late row has none).
+      if (late) {
+        const sig = (x: RowError) => `${x.code}\u0000${x.field}\u0000${x.message}\u0000${x.blockedBy}\u0000${JSON.stringify(x.detail ?? null)}`
+        const own = errs.length ? new Set(errs.map(sig)) : null
+        for (const e of late) if (!own?.has(sig(e))) errs.push(e)
+      }
       if (errs.length || !accept) {
         for (const e of errs) { if (errors.length < KEEP_ERRORS) errors.push(e); else overflow = true }
         for (const k of effects) if (!taint.has(k)) taint.set(k, pos)
@@ -617,7 +649,11 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
     // a refused fact edit can't empty a merged-away wine or a retiring producer (contract § 4.3,
     // `blocked` = depends on the bad row).
     if (op === 'merge' || op === 'retire') effects.push(`ends:${k}`)
-    if (t === 'year' && op === 'upsert' && typeof row.wine === 'string' && row.wine !== w.years.get(id)?.wine) effects.push(`moves:${k}`)
+    // Only a merge into ANOTHER entry can put a year back under a merge.
+    if (op === 'merge' && into !== null && into !== id) effects.push(`merges:${k}`)
+    if (op === 'unmerge') effects.push(`unmerges:${k}`)
+    // Only an explicit empty replacement can leave a merged-away wine without EANs.
+    if (t === 'wine' && op === 'upsert' && Array.isArray(row.eans) && row.eans.length === 0) effects.push(`eanclear:${k}`)
 
     // ── existence and `seen` (frozen pre-batch lastChange) ──
     const storedBefore = t === 'producer' ? state.producers.get(id) : t === 'wine' ? state.wines.get(id) : state.years.get(id)
@@ -657,6 +693,8 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
       // An owned entry is answered exactly like an unknown id: no check reads its state.
       if (!cur || taint.has(k) || ownedBefore) {
         if (!cur && !errs.length && !taint.has(k)) err('gone', null, 'the id is not on prod')
+        // A self-merge is wrong whatever the state: listed even while the entity is tainted.
+        else if (cur && !ownedBefore && op === 'merge' && into === id) err('merge_self', 'into', 'an entry cannot be merged into itself')
         return finish(null)
       }
       const p = priors.get(k) ?? {}
@@ -704,7 +742,10 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
       }
       if (op === 'unmerge') {
         if (cur.status !== 'linked') err('unmerge_not_merged', null, 'the entry is not merged')
-        return finish(() => apply(p.merge ?? PRIOR_FALLBACK, null, 'linked', () => { mergedAt.delete(k); changed(k, pos); touch() }))
+        return finish(() => apply(p.merge ?? PRIOR_FALLBACK, null, 'linked', () => {
+          mergedAt.delete(k); changed(k, pos); touch()
+          if (t === 'year') unmergedAt.set(id, pos)
+        }))
       }
       if (op === 'retire') {
         if (!LIVE.includes(cur.status)) err('retire_not_live', null, 'only a live entry (provisional, confirmed or archived) can be retired')
@@ -842,6 +883,13 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
     const moving = fields.wine !== undefined && (create || fields.wine !== before?.wine)
     if (moving && fields.wine) {
       const target = w.wines.get(fields.wine)
+      // The moves a refused row would have made, for the batch-end checks: an existing year moved
+      // to a known shared wine leaves its old wine (`moves:`, a loser's live years), and to one that
+      // is not merged it is no longer under a merged-away wine (`movesto:`, amendment A2).
+      if (before && target && target.scope === 'shared') {
+        effects.push(`moves:${k}`)
+        if (target.status !== 'linked') effects.push(`movesto:${k}`)
+      }
       if (tainted(key('wine', fields.wine))) { /* blocked */ }
       else if (!target || target.scope !== 'shared') err('unknown_ref', 'wine', 'wine names an unknown wine', { detail: { ref: fields.wine } })
       else if (target.status === 'linked') err('ref_merged', 'wine', 'wine names a merged-away wine', { detail: { ref: fields.wine } })
@@ -898,8 +946,9 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
       : { pos: cause, op: r.op as string, type: r.type as string, id: r.id as string, class: ROW_CODES[code], code, field: null, message, detail })
   }
   const firstTaint = (keys: string[]) => {
-    const ps = keys.map(x => taint.get(x)).filter((p): p is number => p !== undefined)
-    return ps.length ? Math.min(...ps) : undefined
+    let first: number | undefined
+    for (const x of keys) { const p = taint.get(x); if (p !== undefined && (first === undefined || p < first)) first = p }
+    return first
   }
   for (const [k, pos] of [...mergedAt].sort((a, b) => a[1] - b[1])) {
     const [t, id] = k.split(':') as [CatType, string]
@@ -911,15 +960,33 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
     } else if (t === 'wine') {
       const years = [...slotsOf(id).values()].filter(y => w.years.get(y)?.status !== 'linked').sort()
       if (years.length) {
-        // Only a refused row that would have moved or merged one of these years could change it.
-        const b = firstTaint(years.flatMap(y => [`ends:year:${y}`, `moves:year:${y}`]))
+        // Only a refused row that would have moved or merged one of these years could change it
+        // (a retired year is still not merged).
+        const b = firstTaint(years.flatMap(y => [`merges:year:${y}`, `moves:year:${y}`]))
         lateErr(pos, 'loser_has_years', 'the merged-away wine still has live years at the end of the batch', { years: years.slice(0, 20) }, b)
       }
       const eans = w.wines.get(id)?.eans ?? []
       if (eans.length) {
-        lateErr(pos, 'loser_has_eans', 'the merged-away wine still has EANs at the end of the batch', { eans: eans.slice(0, 20) }, firstTaint(eans.map(e => `ean:${e}`)))
+        // Only a refused row that would have emptied this wine's own set could satisfy it.
+        lateErr(pos, 'loser_has_eans', 'the merged-away wine still has EANs at the end of the batch', { eans: eans.slice(0, 20) }, firstTaint([`eanclear:wine:${id}`]))
       }
     }
+  }
+  // The same two rules for a wine merged away BEFORE this batch (the data side's review,
+  // 2026-12-02): a row that leaves such a wine with a live year (a year's unmerge) or with EANs
+  // (an upsert sending a non-empty set) is refused, judged at batch end like the merge's own
+  // checks (a later row may unmerge the wine). A wine this batch merged is the merge row's (above).
+  const stillMerged = (wine: string) => w.wines.get(wine)?.status === 'linked' && !mergedAt.has(key('wine', wine))
+  for (const [yid, pos] of [...unmergedAt].sort((a, b) => a[1] - b[1])) {
+    const y = w.years.get(yid)
+    if (!y || y.status === 'linked' || !stillMerged(y.wine)) continue
+    const b = firstTaint([`unmerges:wine:${y.wine}`, `merges:year:${yid}`, `movesto:year:${yid}`])
+    lateErr(pos, 'loser_has_years', 'the year\'s wine is still merged away at the end of the batch (unmerge the wine first)', { years: [yid] }, b)
+  }
+  for (const [wine, f] of [...finalEans].sort((a, b) => a[1].pos - b[1].pos)) {
+    if (!f.set.length || !stillMerged(wine)) continue
+    lateErr(f.pos, 'loser_has_eans', 'the wine is merged away at the end of the batch: it can hold no EANs', { eans: f.set.slice(0, 20) },
+      firstTaint([`unmerges:wine:${wine}`, `eanclear:wine:${wine}`]))
   }
   // Year redirects (contract § 5.2): every merged year a row of this batch could have moved
   // off its wine's family points at a year of the same (resolved) wine. Affected: the years a
@@ -928,7 +995,7 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
   {
     const winesChanged = [...changedAt.keys()].filter(x => x.startsWith('wine:')).map(x => x.slice(5))
     const incomingBefore = new Map<string, string[]>()
-    for (const s of state.wines.values()) if (s.linksTo) incomingBefore.set(s.linksTo, [...(incomingBefore.get(s.linksTo) ?? []), s.id])
+    for (const s of state.wines.values()) if (s.linksTo) { const l = incomingBefore.get(s.linksTo); if (l) l.push(s.id); else incomingBefore.set(s.linksTo, [s.id]) }
     const family = new Set<string>()
     for (const x of winesChanged) {
       const walk = [x]
@@ -936,7 +1003,9 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
         const y = walk.pop()!
         if (family.has(y)) continue
         family.add(y)
-        walk.push(...(incoming.wine.get(y) ?? []), ...(incomingBefore.get(y) ?? []))
+        // Appended one by one: a wide merge family must not hit the engine's argument limit.
+        for (const x of incoming.wine.get(y) ?? []) walk.push(x)
+        for (const x of incomingBefore.get(y) ?? []) walk.push(x)
       }
     }
     const affected = new Set<string>([...changedAt.keys()].filter(x => x.startsWith('year:')).map(x => x.slice(5)))
@@ -959,7 +1028,7 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
   }
   if (late.size) {
     for (const list of late.values()) for (const e of list) errors.push(e)
-    return { result: refusedResult(errors, overflow), late }
+    return { result: refusedResult(errors, overflow), late, all: errors }
   }
 
   // ── At batch end: the final EAN map (contract § 5.1) ──
@@ -993,10 +1062,10 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
   }
   if (late.size) {
     for (const list of late.values()) for (const e of list) errors.push(e)
-    return { result: refusedResult(errors, overflow), late }
+    return { result: refusedResult(errors, overflow), late, all: errors }
   }
 
-  if (errors.length) return { result: refusedResult(errors, overflow), late }
+  if (errors.length) return { result: refusedResult(errors, overflow), late, all: errors }
   const eanPositions = new Map<string, number[]>()
   for (const [wine, setters] of eanSetters) eanPositions.set(wine, setters)
   const sorted = (s: Set<string>) => [...s].sort()
@@ -1006,6 +1075,7 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
       touched: { producers: sorted(touched.producers), wines: sorted(touched.wines), years: sorted(touched.years) },
     },
     late,
+    all: [],
   }
 }
 
@@ -1021,8 +1091,60 @@ function mergeSorted(a: number[], b: number[]): number[] {
 }
 
 function refusedResult(errors: RowError[], overflow = false): PlanRefused {
-  const sorted = dedupe(errors).sort((a, b) => a.pos - b.pos)
+  const sorted = untangle(dedupe(errors)).sort((a, b) => a.pos - b.pos)
   return { ok: false, errors: sorted.slice(0, MAX_ERRORS), truncated: overflow || sorted.length > MAX_ERRORS }
+}
+
+// `blocked` never forms a cycle (contract § 4.3: a row names the bad row it depends on, and a
+// sender follows it to the row to fix). Across planning rounds one can still close: a row refused
+// for its own reason is blocked by an earlier row whose batch-end check waited on a row that
+// depended on it (unmerge Y, a bad edit of Y, merge Y back: 0 → 2 → 1 → 0). Each cycle is broken,
+// before the ACK's cap, at a row with a reason of its own (or another `blocked`): its entry in the
+// cycle is dropped. A cycle of rows refused only by each other is left as found (none is known: the
+// freeze in round() keeps the reason at the end of a chain) and the search goes on past it.
+export function untangle(errors: RowError[]): RowError[] {
+  const blocked = new Map<number, RowError[]>()
+  const own = new Set<number>()
+  for (const e of errors) {
+    if (e.code !== 'blocked' || e.blockedBy === undefined) { own.add(e.pos); continue }
+    const l = blocked.get(e.pos)
+    if (l) l.push(e); else blocked.set(e.pos, [e])
+  }
+  const drop = new Set<RowError>(), kept = new Set<RowError>()
+  const live = (pos: number) => (blocked.get(pos) ?? []).filter(e => !drop.has(e))
+  for (let cycle = findCycle(blocked, drop, kept); cycle; cycle = findCycle(blocked, drop, kept)) {
+    const cut = cycle.find(e => own.has(e.pos)) ?? cycle.find(e => live(e.pos).length > 1)
+    if (cut) drop.add(cut)
+    else for (const e of cycle) kept.add(e)
+  }
+  return drop.size ? errors.filter(e => !drop.has(e)) : errors
+}
+
+// One cycle of `blocked` entries (each entry an edge pos → blockedBy), or null; dropped and kept
+// entries are not followed. Iterative DFS.
+function findCycle(blocked: Map<number, RowError[]>, drop: Set<RowError>, kept: Set<RowError>): RowError[] | null {
+  const seen = new Map<number, 'open' | 'done'>()
+  for (const start of blocked.keys()) {
+    if (seen.has(start)) continue
+    const stack: { pos: number; i: number }[] = [{ pos: start, i: 0 }]
+    const path: RowError[] = []
+    seen.set(start, 'open')
+    while (stack.length) {
+      const top = stack[stack.length - 1]
+      const edges = blocked.get(top.pos) ?? []
+      if (top.i >= edges.length) { seen.set(top.pos, 'done'); stack.pop(); path.pop(); continue }
+      const e = edges[top.i++]
+      if (drop.has(e) || kept.has(e)) continue
+      const next = e.blockedBy!
+      const at = seen.get(next)
+      if (at === 'open') return [...path.slice(stack.findIndex(f => f.pos === next)), e]
+      if (at === 'done') continue
+      seen.set(next, 'open')
+      stack.push({ pos: next, i: 0 })
+      path.push(e)
+    }
+  }
+  return null
 }
 
 // One entry per (position, code, field, message): a row with two causes of one code keeps both

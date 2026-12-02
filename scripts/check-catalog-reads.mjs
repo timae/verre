@@ -58,7 +58,11 @@ const EXPECTED = {
   // absence checked, and `productsLedBy` (the wines whose doc carries a renamed
   // producer: its reverse alias closure, raw on purpose like the docs); nothing
   // shown or counted.
-  'lib/catalogWrite.ts': 26,
+  // The purge guard (ruled 2026-12-02 with the catalog-maintenance side): the
+  // stored merge pointers of and into the entries a purge names (one statement,
+  // four arms), the two deletes conditioned on them, and the re-read that tells a
+  // merge committed meanwhile from a missing id; nothing shown or counted.
+  'lib/catalogWrite.ts': 30,
   // The catalogue import's input closure (build plan § 6.1): the STORED rows a
   // batch names or references (merge pointers included: the import works on
   // stored entries, never resolved ones), locked FOR UPDATE under the exclusive

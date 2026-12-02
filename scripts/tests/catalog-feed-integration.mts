@@ -275,8 +275,8 @@ async function main() {
 
   console.log('\n9. The receipt: an import batch\'s ACK rows get each numbered entity\'s final number')
   const sid = `feed.${RUN}`
-  await sql(A, `INSERT INTO catalog_import_sessions (id,dry_run,large,expected,open_sha,key_id,pin_contract,pin_fold,pin_fingerprint)
-    VALUES ($1,true,false,'{}',repeat('a',64),'k1','v1','fold1:x','sf1:x'),($2,true,false,'{}',repeat('a',64),'k1','v1','fold1:x','sf1:x')`, [sid, `${sid}.other`])
+  await sql(A, `INSERT INTO catalog_import_sessions (id,dry_run,large,expected,open_sha,key_id,pin_contract,pin_fold,pin_fingerprint,pin_generation)
+    VALUES ($1,true,false,'{}',repeat('a',64),'k1','v1','fold1:x','sf1:x','gen1:x'),($2,true,false,'{}',repeat('a',64),'k1','v1','fold1:x','sf1:x','gen1:x')`, [sid, `${sid}.other`])
   const ack = (rows: unknown[]) => JSON.stringify({ session: sid, batch: 1, outcome: 'applied', rows })
   es = await tx(A, async c => {
     await sql(c, `SELECT set_config('verre.catalog_origin', $1, true)`, [JSON.stringify({ kind: 'import', session: sid, batch: 1, pos: [0] })])
@@ -433,8 +433,8 @@ async function main() {
         await sql(A, `INSERT INTO catalog_purged (entity_type, entity_id, n) SELECT 'wine', $1 || g, g FROM generate_series(1, 50000) g`, [id('G')])
         await sql(A, `INSERT INTO producers (id, name, status) SELECT $1 || lpad(g::text, 6, '0'), 'Plan ' || g, 'confirmed' FROM generate_series(1, $2::int) g`, [id(`Q${n}_`), n])
         await sql(A, `UPDATE producers SET region = 'Plan' WHERE id LIKE $1`, [`${id(`Q${n}_`)}%`])
-        await sql(A, `INSERT INTO catalog_import_sessions (id, dry_run, large, expected, open_sha, key_id, pin_contract, pin_fold, pin_fingerprint)
-          VALUES ($1, false, false, '{}', repeat('a', 64), 'k', 'v1', 'f', 's')`, [sess])
+        await sql(A, `INSERT INTO catalog_import_sessions (id, dry_run, large, expected, open_sha, key_id, pin_contract, pin_fold, pin_fingerprint, pin_generation)
+          VALUES ($1, false, false, '{}', repeat('a', 64), 'k', 'v1', 'f', 's', 'g')`, [sess])
         await sql(A, `INSERT INTO catalog_import_batches (session_id, n, body_sha, outcome, rows_total, op_counts, ack, ack_expires_at)
           SELECT $1, 1, repeat('b', 64), 'applied', $3::int, '{}', jsonb_build_object('rows', jsonb_agg(jsonb_build_object('pos', g - 1, 'type', 'producer', 'id', $2 || lpad(g::text, 6, '0'), 'lastChange', 0) ORDER BY g)), now()
             FROM generate_series(1, $3::int) g`, [sess, id(`Q${n}_`), n])

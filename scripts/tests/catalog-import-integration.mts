@@ -3,7 +3,7 @@
 // preload would capture (lib-node/raw-target.cjs) is supplied through the same
 // AsyncLocalStorage, and every request is signed like the data side's sender.
 //   § 1  the read-only snapshot (REPEATABLE READ READ ONLY, a write refused, the path restored)
-//   § 2  the handshake: the three values equal appendix A and the fold query run directly
+//   § 2  the handshake: the values equal appendix A, the fold query and the generation run directly
 //   § 3  auth in front of every pull route; scope; the pull limit (per key, 429 busy)
 //   § 4  the feed: entries, origins, states (null when gone), paging, `next`, `upTo`,
 //        a cursor past the counter, `cursor_expired` at the retention boundary
@@ -14,7 +14,7 @@
 //   § 8  import sessions: the § 5 precedence route by route (open, PUT, GET, finalize,
 //        abandon), replays, conflicts, an expired slot, concurrent identical opens, scope
 //   § 9  admission and the gate: a held admission → 429 at once; a held gate → 429 within
-//        the bound; the hold; pins moved
+//        the bound; the hold; pins moved; the generation bumped under an open session
 //   § 10 expiry (lazy, written under admission), finalize (shape, incomplete, close), abandon
 //   § 11 dry runs leave nothing (no row, no feed entry, no search doc)
 //   § 12 the ordered executor: creates, sets, a lead swap, EAN moves both ways, a year move
@@ -37,6 +37,11 @@
 //        replayed after the missing seal, expiry extension, retention (180 days, the job),
 //        two dry runs that conflict for real (bottles untouched), retire / unretire (picks,
 //        search, a linked bottle keeps working), `unknown` on the pull, a pre-feed purge seed
+//   § 19 the purge guard (ruled 2026-12-02): a merged-away wine or year, a wine with a merged
+//        year and a merge survivor are refused, links, feed and purge list intact; a later
+//        unmerge still restores everything
+//   § 20 merge chains (kept by the data side): A → B → C → D from three deliveries; reads, picks,
+//        bottles, a save and search through the chain; an unmerge of B in the middle
 //
 //   DATABASE_URL=<throwaway> REDIS_URL=<throwaway> npx tsx scripts/tests/catalog-import-integration.mts
 import pg from 'pg'
@@ -152,7 +157,11 @@ try {
     const r = await call('handshake', '/api/catalog/v1/handshake')
     ok(r.status === 200 && r.json.contract === 'v1' && r.json.schemaFingerprint === sf1 && r.json.foldIdentity === fold,
       `GET /handshake = contract v1, appendix A, the fold query run directly (${String(fold)}, ${String(sf1).slice(0, 12)}…)`, r.json)
-    ok(JSON.stringify(Object.keys(r.json)) === '["contract","foldIdentity","schemaFingerprint"]', 'the handshake answer carries exactly the three values')
+    // The generation's definition (amendment A1), retyped here on purpose: a change to it fails this.
+    const gen = (await q(`SELECT 'gen1:' || left(encode(sha256(convert_to(g.token || ':' || g.tableoid::text || ':' || left(pg_walfile_name(pg_current_wal_lsn()), 8), 'UTF8')), 'hex'), 32) AS v
+      FROM catalog_generation g`))[0].v
+    ok(r.json.generation === gen && /^gen1:[0-9a-f]{32}$/.test(gen), `… and the generation: the stored token, the table's OID, the timeline (${gen})`)
+    ok(JSON.stringify(Object.keys(r.json)) === '["contract","foldIdentity","schemaFingerprint","generation"]', 'the handshake answer carries exactly the four values')
     ok(r.headers.get('cache-control') === 'private, no-store', 'answers are private, no-store')
   }
 
@@ -205,7 +214,8 @@ try {
     ok(r.status === 200 && r.json.upTo === n1 && mine.length === n1 - n0, `entries above the cursor up to the counter (${n0} → ${n1}, ${mine.length})`, r.json)
     ok(mine.every((e, i) => e.n === n0 + 1 + i), 'numbered in order, no gap here')
     ok(r.json.next === n1, '`next` = the last n')
-    ok(r.json.contract === 'v1' && /^fold1:/.test(r.json.foldIdentity) && /^[0-9a-f]{64}$/.test(r.json.schemaFingerprint), 'every pull answer carries the three handshake values')
+    ok(r.json.contract === 'v1' && /^fold1:/.test(r.json.foldIdentity) && /^[0-9a-f]{64}$/.test(r.json.schemaFingerprint) && /^gen1:[0-9a-f]{32}$/.test(r.json.generation),
+      'every pull answer carries the four handshake values')
     const w = mine.find(e => e.type === 'wine' && e.id === id('w1'))
     ok(w && w.op === 'create' && JSON.stringify(w.origin) === '{"kind":"app","actor":"user"}', `the wine's create, origin app/user (${JSON.stringify(w?.origin)})`)
     ok(w?.state?.abv === 13.5 && JSON.stringify(w.state.grapes) === '["Riesling","Gruner"]' && JSON.stringify(w.state.producers.map((p: Json) => p.id)) === JSON.stringify([id('p1'), id('p2')].sort()) && JSON.stringify(w.state.eans) === JSON.stringify(EANS),
@@ -360,7 +370,7 @@ try {
     return { batches: batches.length, rows: batches.reduce((a, b) => a + b.length, 0), ops }
   }
   const openBody = (sid: string, expected: Json, over: Json = {}) =>
-    JSON.stringify({ session: sid, contract: 'v1', foldIdentity: hs.foldIdentity, schemaFingerprint: hs.schemaFingerprint, dryRun: false, large: false, expected, ...over })
+    JSON.stringify({ session: sid, contract: 'v1', foldIdentity: hs.foldIdentity, schemaFingerprint: hs.schemaFingerprint, generation: hs.generation, dryRun: false, large: false, expected, ...over })
   const SESS = '/api/catalog/v1/import/sessions'
   const open = (body: string, key: Key = 'import') => call('open', SESS, { method: 'POST', body, key })
   const put = (sid: string, n: number | string, rows: Json[] | string, key: Key = 'import') =>
@@ -401,6 +411,7 @@ try {
       [JSON.stringify({ ...JSON.parse(body), expected: { ...expected, rows: 3 } }), 'ops not adding up to rows'],
       [JSON.stringify({ ...JSON.parse(body), expected: { batches: 1, rows: 0, ops: { upsert: 0 } } }), 'an op count missing'],
       [body.replace('"dryRun":false', '"dryRun":false,"dryRun":false'), 'a duplicate key'],
+      [JSON.stringify({ ...JSON.parse(body), generation: undefined }), 'the generation missing (a required pin)'],
       ['not json', 'not JSON'],
     ] as const) {
       const r = await open(b)
@@ -409,10 +420,13 @@ try {
     const wrongPin = await open(openBody(s, expected, { schemaFingerprint: '0'.repeat(64) }))
     ok(wrongPin.status === 409 && wrongPin.json.error.code === 'handshake_mismatch' && wrongPin.json.error.live?.schemaFingerprint === hs.schemaFingerprint,
       'open with another fingerprint → 409 handshake_mismatch carrying the live values')
+    const wrongGen = await open(openBody(s, expected, { generation: 'gen1:' + '0'.repeat(32) }))
+    ok(wrongGen.status === 409 && wrongGen.json.error.code === 'handshake_mismatch' && wrongGen.json.error.live?.generation === hs.generation,
+      'open with another generation → 409 handshake_mismatch carrying the live generation')
     const wrongContract = await open(openBody(s, expected, { contract: 'v2' }))
     ok(wrongContract.status === 409 && wrongContract.json.error.code === 'handshake_mismatch', 'contract v2 → handshake_mismatch')
     const o = await open(body)
-    ok(o.status === 200 && o.json.session === s && o.json.state === 'open' && o.json.schemaFingerprint === hs.schemaFingerprint && o.json.dryRun === false,
+    ok(o.status === 200 && o.json.session === s && o.json.state === 'open' && o.json.schemaFingerprint === hs.schemaFingerprint && o.json.generation === hs.generation && o.json.dryRun === false,
       'open → 200, state open, the pins', o.json)
     const again = await open(body)
     ok(again.status === 200 && JSON.stringify(again.json) === JSON.stringify(o.json), 'the exact same open again → the same session')
@@ -603,6 +617,43 @@ try {
     ok(moved.status === 409 && moved.json.error.code === 'handshake_mismatch', 'the session pins differ from the live values → handshake_mismatch')
     ok((await abandon(s)).json.state === 'abandoned', 'abandon works whatever the handshake says')
   }
+  // The generation (amendment A1): the restore runbook's bump between an open and its next batch.
+  // That session takes no further batch and no finalize, its recorded answers still answer, and a
+  // new open must carry the new value.
+  {
+    const s = sid('gen')
+    const one = (tag: string) => [{ op: 'upsert', type: 'producer', id: id(tag), seen: null, name: 'TI Gen' }]
+    const expected = expectedOf([one('g1'), one('g2')])
+    const body = openBody(s, expected)
+    const o = await open(body)
+    ok(o.status === 200 && o.json.generation === hs.generation, 'open → the generation pinned', o.json)
+    ok((await put(s, 1, one('g1'))).json.outcome === 'applied', 'batch 1 applied')
+    const before = hs.generation
+    await A.query(`SELECT catalog_generation_bump('integration § 9')`)
+    const live = (await call('handshake', '/api/catalog/v1/handshake')).json
+    ok(/^gen1:[0-9a-f]{32}$/.test(live.generation) && live.generation !== before && live.schemaFingerprint === hs.schemaFingerprint && live.foldIdentity === hs.foldIdentity,
+      'the bump: a new generation, the fingerprint and the fold unchanged')
+    const b2 = await put(s, 2, one('g2'))
+    ok(b2.status === 409 && b2.json.error.code === 'handshake_mismatch' && b2.json.error.live?.generation === live.generation,
+      'a batch of a session opened before the bump → 409 handshake_mismatch with the live generation')
+    ok((await getAck(s, 2)).status === 404, '… nothing sealed')
+    const f = await fin(s, expected)
+    ok(f.status === 409 && f.json.error.code === 'handshake_mismatch', 'its finalize → 409 handshake_mismatch')
+    ok((await put(s, 1, one('g1'))).json.outcome === 'applied' && (await getAck(s, 1)).status === 200, 'its recorded batch still answers (an exact PUT, a GET)')
+    const replay = await open(body)
+    ok(replay.status === 200 && replay.json.generation === before, 'the exact open again → the recorded session with its old pin')
+    const stale = await open(openBody(sid('gen'), expected, { dryRun: true }), 'dry')
+    ok(stale.status === 409 && stale.json.error.code === 'handshake_mismatch' && stale.json.error.live?.generation === live.generation, 'a new open with the old generation → 409')
+    Object.assign(hs, live)
+    // The old-generation session still holds the one real-session slot: it can only be abandoned.
+    const busy = await open(openBody(sid('gen'), expected))
+    ok(busy.status === 409 && busy.json.error.code === 'session_busy', 'a new REAL open while the old-generation session is open → 409 session_busy')
+    ok((await abandon(s)).json.state === 'abandoned', 'abandon works whatever the handshake says')
+    const real = sid('gen')
+    const fresh = await open(openBody(real, expected))
+    ok(fresh.status === 200 && fresh.json.generation === live.generation, '… after its abandon, a new real open with the new generation → 200')
+    await abandon(real)
+  }
   // A refusal found at batch end needs a second round: it runs with the gate given back (app
   // writes go on), admission still held (one batch at a time).
   {
@@ -639,8 +690,19 @@ try {
     const shape = await fin(s, { ...expected, batches: 3 })
     ok(shape.status === 400 && shape.json.error.code === 'session_shape', 'finalize with another expected → 400 session_shape')
     const inc = await fin(s, expected)
-    ok(inc.status === 409 && inc.json.error.code === 'incomplete' && JSON.stringify(inc.json.error.missingBatches) === '[1,2]' && inc.json.error.rows.sealed === 0,
-      'finalize before any batch → 409 incomplete, listing what is missing', inc.json)
+    ok(inc.status === 409 && inc.json.error.code === 'incomplete' && JSON.stringify(inc.json.error.missingBatches) === '[1,2]' && inc.json.error.rows.sealed === 0
+      && inc.json.error.missingBatchesTruncated === false, 'finalize before any batch → 409 incomplete, listing what is missing (not cut)', inc.json)
+    // The list is cut at 1,000 and says so (interpretation 15): 1,000 missing → whole, 1,001 → cut.
+    for (const [batches, cut] of [[1000, false], [1001, true]] as const) {
+      const ds = sid('cut')
+      const exp = { batches, rows: 0, ops: { upsert: 0, merge: 0, unmerge: 0, retire: 0, unretire: 0, close: 0 } }
+      ok((await open(openBody(ds, exp, { dryRun: true }), 'dry')).status === 200, `a dry session declaring ${batches} batches`)
+      const r = await fin(ds, exp, 'dry')
+      const m = r.json?.error?.missingBatches ?? []
+      ok(r.status === 409 && r.json.error.code === 'incomplete' && m.length === 1000 && m.every((n: number, i: number) => n === i + 1) && r.json.error.missingBatchesTruncated === cut,
+        `finalize with ${batches} missing → the first 1,000 listed, missingBatchesTruncated ${cut}`)
+      await abandon(ds, '', 'dry')
+    }
     ok((await put(s, 1, one)).json.outcome === 'applied', 'batch 1')
     // 7 days after the last sealed batch: expired. Reads don't extend it.
     await q(`UPDATE catalog_import_sessions SET opened_at = now() - interval '9 days', last_sealed_at = now() - interval '7 days 1 minute' WHERE id = $1`, [s])
@@ -1205,7 +1267,7 @@ try {
       await put(s, 1, b)
       await put(s, 2, [prod('q2')])
       const inc = await fin(s, declared)
-      ok(inc.status === 409 && inc.json.error.code === 'incomplete' && JSON.stringify(inc.json.error.missingBatches) === '[]'
+      ok(inc.status === 409 && inc.json.error.code === 'incomplete' && JSON.stringify(inc.json.error.missingBatches) === '[]' && inc.json.error.missingBatchesTruncated === false
         && inc.json.error.rows.expected === 3 && inc.json.error.rows.sealed === 2 && inc.json.error.ops.upsert?.expected === 3 && inc.json.error.ops.upsert?.sealed === 2,
         'every slot sealed but a row short → 409 incomplete, no batch missing, the rows and the upserts short by one', inc.json)
       ok((await abandon(s)).json.state === 'abandoned', '… the session abandoned')
@@ -1336,6 +1398,157 @@ try {
       const d = await deliver([[{ op: 'upsert', type: 'producer', id: seeded, seen: null, name: 'TI Eighteen Seed' }]])
       ok(d.acks[0].json.outcome === 'refused' && d.acks[0].json.errors[0].code === 'purged', 'a create of the seeded id → refused purged', d.acks[0].json)
     }
+  }
+
+  // ── § 19 ───────────────────────────────────────────────────────────────────────────
+  // The purge guard (the data side's review § 6, ruled 2026-12-02): a purge never takes a merge
+  // pointer with it. Each refusal leaves the links, the entries, the feed and the purge list as
+  // they were, and a later unmerge still restores everything.
+  console.log('§ 19 the purge guard')
+  {
+    const { gatedTx } = await import('./lib/gatedTx.mts')
+    const { purgeProduct, purgeVintage, PurgeRefused } = await import('../../lib/catalogWrite.ts')
+    type T = Parameters<typeof purgeProduct>[0]
+    const G = (x: string) => id(`g${x}`)
+    const L = (t: string, x: string) => lastOf(t, G(x))
+    const d0 = await deliver([[
+      { op: 'upsert', type: 'producer', id: G('p1'), seen: null, name: 'TI PG Lead' },
+      { op: 'upsert', type: 'producer', id: G('p2'), seen: null, name: 'TI PG Other' },
+      { op: 'upsert', type: 'wine', id: G('w1'), seen: null, name: 'TI PG One', producers: [{ id: G('p1'), role: 'lead' }] },
+      { op: 'upsert', type: 'wine', id: G('w2'), seen: null, name: 'TI PG Two', producers: [{ id: G('p2'), role: 'lead' }] },
+      { op: 'upsert', type: 'wine', id: G('w3'), seen: null, name: 'TI PG Three', producers: [{ id: G('p2'), role: 'lead' }] },
+      { op: 'upsert', type: 'year', id: G('y1'), seen: null, wine: G('w1'), year: 2019 },
+      { op: 'upsert', type: 'year', id: G('y2'), seen: null, wine: G('w2'), year: 2019 },
+      { op: 'upsert', type: 'year', id: G('y5'), seen: null, wine: G('w3'), year: 2019 },
+      { op: 'upsert', type: 'year', id: G('y6'), seen: null, wine: G('w3'), year: 2018 },
+    ]])
+    ok(d0.acks[0].json.outcome === 'applied', 'the fixtures delivered', d0.acks[0].json)
+    await tx(async () => {
+      await q(`INSERT INTO wines (id, session_id, origin, name, producer, vintage, style, product_id, vintage_id) VALUES ($1, NULL, 'standalone', 'stale', 'stale', 'xx', 'red', $2, $3)`,
+        [G('b1'), G('w1'), G('y1')])
+      await q(`INSERT INTO bookmarks (user_id, wine_id, product_id, vintage_id, name, producer, vintage) VALUES ($1, $2, $3, $4, 'stale', 'stale', 'xx')`, [user, G('b1'), G('w1'), G('y1')])
+    })
+    const d1 = await deliver([[
+      { op: 'merge', type: 'wine', id: G('w1'), into: G('w2'), seen: await L('wine', 'w1') },
+      { op: 'merge', type: 'year', id: G('y1'), into: G('y2'), seen: await L('year', 'y1') },
+      { op: 'merge', type: 'year', id: G('y6'), into: G('y5'), seen: await L('year', 'y6') },
+    ]])
+    ok(d1.acks[0].json.outcome === 'applied', 'merged: a wine with its year into another wine\'s, and a year into another year of its own wine', d1.acks[0].json)
+    const snap = async () => JSON.stringify({
+      bottle: (await q(`SELECT product_id, vintage_id, name FROM wines WHERE id = $1`, [G('b1')]))[0],
+      save: (await q(`SELECT product_id, vintage_id, name FROM bookmarks WHERE user_id = $1 AND wine_id = $2`, [user, G('b1')]))[0],
+      entries: await q(`SELECT id, status, links_to FROM wine_products WHERE id = ANY($1) UNION ALL SELECT id, status, links_to FROM wine_vintages WHERE id = ANY($2) ORDER BY id`,
+        [[G('w1'), G('w2'), G('w3')], [G('y1'), G('y2'), G('y5'), G('y6')]]),
+      feed: await counter(),
+      purged: (await q(`SELECT count(*)::int AS n FROM catalog_purged`))[0].n,
+    })
+    const before = await snap()
+    for (const [label, fn, why] of [
+      ['the merged-away wine', (t: T) => purgeProduct(t, G('w1')), /the wine is merged away/],
+      ['the merged-away year', (t: T) => purgeVintage(t, G('y1')), /a year is merged away/],
+      ['a wine whose year is merged away', (t: T) => purgeProduct(t, G('w3')), /a year is merged away/],
+      ['the survivor wine', (t: T) => purgeProduct(t, G('w2')), /a merge points at the wine/],
+      ['the survivor year', (t: T) => purgeVintage(t, G('y2')), /a merge points at a year/],
+      ['the year another year of its wine merged into', (t: T) => purgeVintage(t, G('y5')), /a merge points at a year/],
+    ] as const) {
+      let err: unknown = null
+      try { await gatedTx(prisma, fn, { timeout: 30_000 }) } catch (e) { err = e }
+      ok(err instanceof PurgeRefused && why.test((err as Error).message), `a purge of ${label} → refused (${(err as Error | null)?.message})`)
+    }
+    ok(await snap() === before, 'every refused purge left the links, the entries, the feed and the purge list as they were')
+    const d2 = await deliver([[
+      { op: 'unmerge', type: 'year', id: G('y1'), seen: await L('year', 'y1') },
+      { op: 'unmerge', type: 'wine', id: G('w1'), seen: await L('wine', 'w1') },
+      { op: 'unmerge', type: 'year', id: G('y6'), seen: await L('year', 'y6') },
+    ]])
+    ok(d2.acks[0].json.outcome === 'applied', 'a later unmerge of all three', d2.acks[0].json)
+    const b = (await q(`SELECT product_id, vintage_id, name FROM wines WHERE id = $1`, [G('b1')]))[0]
+    const k = (await q(`SELECT product_id, vintage_id, name FROM bookmarks WHERE user_id = $1 AND wine_id = $2`, [user, G('b1')]))[0]
+    ok(b.product_id === G('w1') && b.vintage_id === G('y1') && b.name === 'TI PG One' && k.product_id === G('w1') && k.vintage_id === G('y1') && k.name === 'TI PG One',
+      'the unmerge restores everything: the bottle and the save read the loser again, their links as they were', { b, k })
+    // The guard refuses pointers only: once nothing points at it, the year is purged.
+    await gatedTx(prisma, t => purgeVintage(t, G('y6')), { timeout: 30_000 })
+    ok((await q(`SELECT count(*)::int AS n FROM wine_vintages WHERE id = $1`, [G('y6')]))[0].n === 0
+      && (await q(`SELECT count(*)::int AS n FROM catalog_purged WHERE entity_type = 'year' AND entity_id = $1`, [G('y6')]))[0].n === 1,
+      'an unmerged year nothing points at: purged, on the purge list')
+  }
+
+  // ── § 20 ───────────────────────────────────────────────────────────────────────────
+  // Merge chains (the data side keeps them, 2026-12-02): A into B, later B into C, later C into
+  // D, each a delivery of its own, and nobody re-points A. Reads, picks, bottles, saves and
+  // search resolve through the whole chain; an unmerge in the middle (B) puts A and B back
+  // under B by itself, while C stays under D.
+  console.log('§ 20 merge chains')
+  {
+    const { loadEntries } = await import('../../lib/catalogEntries.ts')
+    const { resolveCatalogLink } = await import('../../lib/catalogWrite.ts')
+    const { searchBottles } = await import('../../lib/catalogSearch.ts')
+    const C = (x: string) => id(`c${x}`)
+    const L = (t: string, x: string) => lastOf(t, C(x))
+    const word = (x: string) => `chain${x}${RUN}`
+    const W = ['a', 'b', 'c', 'd'] as const
+    const d0 = await deliver([[
+      { op: 'upsert', type: 'producer', id: C('p'), seen: null, name: 'TI Chain Producer' },
+      ...W.map(x => ({ op: 'upsert', type: 'wine', id: C(`w${x}`), seen: null, name: `TI Chain ${word(x)}`, producers: [{ id: C('p'), role: 'lead' }] })),
+      ...W.map(x => ({ op: 'upsert', type: 'year', id: C(`y${x}`), seen: null, wine: C(`w${x}`), year: 2019 })),
+    ]])
+    ok(d0.acks[0].json.outcome === 'applied', 'four wines, a year each', d0.acks[0].json)
+    await tx(async () => {
+      for (const x of ['a', 'b', 'c']) {
+        await q(`INSERT INTO wines (id, session_id, origin, name, producer, vintage, style, product_id, vintage_id) VALUES ($1, NULL, 'standalone', 'stale', 'stale', 'xx', 'red', $2, $3)`,
+          [C(`b${x}`), C(`w${x}`), C(`y${x}`)])
+      }
+      await q(`INSERT INTO bookmarks (user_id, wine_id, product_id, vintage_id, name, producer, vintage) VALUES ($1, $2, $3, $4, 'stale', 'stale', 'xx')`, [user, C('ba'), C('wa'), C('ya')])
+    })
+    const step = async (loser: string, into: string) => {
+      const d = await deliver([[
+        { op: 'merge', type: 'wine', id: C(`w${loser}`), into: C(`w${into}`), seen: await L('wine', `w${loser}`) },
+        { op: 'merge', type: 'year', id: C(`y${loser}`), into: C(`y${into}`), seen: await L('year', `y${loser}`) },
+      ]])
+      ok(d.acks[0].json.outcome === 'applied', `merge ${loser.toUpperCase()} into ${into.toUpperCase()} (its year with it)`, d.acks[0].json)
+    }
+    await step('a', 'b'); await step('b', 'c'); await step('c', 'd')
+    const pointers = async () => {
+      const r = await call('entities', `/api/catalog/v1/entities?type=wine&ids=${W.map(x => C(`w${x}`)).join(',')}`)
+      return Object.fromEntries(r.json.entities.map((e: Json) => [e.id, e.linksTo]))
+    }
+    const label = async (x: string) => (await q(`SELECT name FROM wines WHERE id = $1`, [C(`b${x}`)]))[0].name
+    const saved = async () => (await q(`SELECT name, product_id, vintage_id FROM bookmarks WHERE user_id = $1 AND wine_id = $2`, [user, C('ba')]))[0]
+    const entry = async () => (await loadEntries([{ productId: C('wa'), vintageId: C('ya') }])).get(`${C('wa')}|${C('ya')}`)
+    const found = async () => (await searchBottles(word('a'))).results.map(r => r.id)
+    let p = await pointers()
+    ok(p[C('wa')] === C('wb') && p[C('wb')] === C('wc') && p[C('wc')] === C('wd') && p[C('wd')] === null, 'the pull shows the chain as stored: A → B → C → D, A never re-pointed', p)
+    ok(await label('a') === `TI Chain ${word('d')}` && await label('b') === `TI Chain ${word('d')}` && await label('c') === `TI Chain ${word('d')}`,
+      'bottles of A, B and C read D (three, two and one steps)')
+    let k = await saved()
+    ok(k.name === `TI Chain ${word('d')}` && k.product_id === C('wa') && k.vintage_id === C('ya'), 'a save of A reads D, its stored link kept', k)
+    let e = await entry()
+    ok(e?.productId === C('wd') && e?.vintageId === C('yd') && e?.name === `TI Chain ${word('d')}`, 'the entry read of A resolves to D and its year', e)
+    let pick = await resolveCatalogLink(C('wa'), C('ya'))
+    ok(pick.productId === C('wd') && pick.vintageId === C('yd'), 'a pick of A follows the chain to D', pick)
+    let hits = await found()
+    ok(hits[0] === C('wd') && !hits.some(h => [C('wa'), C('wb'), C('wc')].includes(h)), `searching A's own word finds D, never a merged-away id (${hits.join(',')})`)
+
+    // The unmerge in the middle: B (and its year) back. A still points at B and is under B again.
+    const d4 = await deliver([[
+      { op: 'unmerge', type: 'year', id: C('yb'), seen: await L('year', 'yb') },
+      { op: 'unmerge', type: 'wine', id: C('wb'), seen: await L('wine', 'wb') },
+    ]])
+    ok(d4.acks[0].json.outcome === 'applied', 'unmerge B (and its year), the middle of the chain', d4.acks[0].json)
+    p = await pointers()
+    ok(p[C('wa')] === C('wb') && p[C('wb')] === null && p[C('wc')] === C('wd'), 'the pull: A → B, B live, C → D', p)
+    ok(await label('a') === `TI Chain ${word('b')}` && await label('b') === `TI Chain ${word('b')}` && await label('c') === `TI Chain ${word('d')}`,
+      'bottles of A and B read B again; C\'s still read D')
+    k = await saved()
+    ok(k.name === `TI Chain ${word('b')}` && k.product_id === C('wa'), 'the save of A reads B', k)
+    e = await entry()
+    ok(e?.productId === C('wb') && e?.vintageId === C('yb'), 'the entry read of A resolves to B', e)
+    pick = await resolveCatalogLink(C('wa'), C('ya'))
+    ok(pick.productId === C('wb') && pick.vintageId === C('yb'), 'a pick of A lands on B', pick)
+    hits = await found()
+    // A's word matches A exactly (now resolving to B, first); a short answer is widened by the
+    // typo pass, so D (one letter off: "chaind…") may follow it, ranked below.
+    ok(hits[0] === C('wb') && !hits.some(h => [C('wa'), C('wc')].includes(h)), `searching A's word finds B first (${hits.join(',')})`)
   }
 
   // ── cleanup: this run's import fixtures (journalled purges, like § 7) ──────────────────

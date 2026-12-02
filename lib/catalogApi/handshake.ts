@@ -3,14 +3,29 @@ import { prisma } from '@/lib/prisma'
 import { APPENDIX_A_SF1, FOLD_IDENTITY, splitAppendix } from '@/lib/catalogApi/sql'
 
 // The handshake (contract v1 § 3; build plan § 4): the contract version, the fold
-// identity and the schema fingerprint (appendix A, sf1). 🔒 Computed FRESH on every use,
-// never cached. Every value we ANSWER (GET /handshake, the pull, a mismatch from the preflight)
-// is read inside a READ ONLY transaction (sf1 is defined as run in one); an import's decisive
-// comparison re-reads inside the request's own transaction (interpretation 38: the same query
-// over the system catalogues, so the same value).
+// identity, the schema fingerprint (appendix A, sf1) and the generation (amendment A1, below).
+// 🔒 Computed FRESH on every use, never cached. Every value we ANSWER (GET /handshake, the pull,
+// a mismatch from the preflight) is read inside a READ ONLY transaction (sf1 is defined as run in
+// one); an import's decisive comparison re-reads inside the request's own transaction
+// (interpretation 38: the same pure reads, of the system catalogues, the generation's row and the
+// WAL position, so the same value).
 
 export const CONTRACT_VERSION = 'v1'
-export type Handshake = { contract: typeof CONTRACT_VERSION; foldIdentity: string; schemaFingerprint: string }
+export type Handshake = { contract: typeof CONTRACT_VERSION; foldIdentity: string; schemaFingerprint: string; generation: string }
+
+// The generation (amendment A1 to v1, migration 20261201090600): with the restore runbook's
+// renewal it changes on every restore or rewind of this database; on a failover by the timeline,
+// unless a timeline number is reused with the same token and table (then only the renewal does). A hash of three things, each of which catches what the others miss
+// (verified on PG 17, sandbox, 2026-12-02): the stored token (`catalog_generation_bump`, the
+// restore runbook: a copy that comes up by crash recovery, a data-only restore, a restore of some
+// tables), the token table's OID (a full dump restore creates the table anew) and the INSERTION
+// timeline (the end of every point-in-time restore and every failover starts a new one at once;
+// pg_control_checkpoint() would lag until the next checkpoint). Schema-qualified throughout, so
+// it reads the same under any search_path. Both functions are PUBLIC on stock Postgres.
+const GENERATION = `SELECT 'gen1:' || pg_catalog.left(pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+    g.token || ':' || g.tableoid::pg_catalog.text || ':' || pg_catalog.left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 8),
+    'UTF8')), 'hex'), 32) AS generation
+  FROM public.catalog_generation g WHERE g.one`
 
 type Tx = Prisma.TransactionClient
 
@@ -25,12 +40,15 @@ export async function readHandshake(tx: Tx): Promise<Handshake> {
     await tx.$queryRawUnsafe<Record<string, unknown>[]>(FOLD_IDENTITY),
     await tx.$queryRawUnsafe<{ fingerprint: unknown }[]>(query),
   ] as const)
+  const gen = await tx.$queryRawUnsafe<{ generation: unknown }[]>(GENERATION)
   const foldIdentity = fold.length === 1 ? Object.values(fold[0])[0] : null
   const schemaFingerprint = sf1.length === 1 ? sf1[0].fingerprint : null
+  const generation = gen.length === 1 ? gen[0].generation : null
   // "Cannot compute one" is the same failure as "computes a different one": never skipped.
   if (typeof foldIdentity !== 'string' || !/^fold1:[0-9a-f]{32}$/.test(foldIdentity)) throw new Error('fold identity unavailable')
   if (typeof schemaFingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(schemaFingerprint)) throw new Error('schema fingerprint unavailable')
-  return { contract: CONTRACT_VERSION, foldIdentity, schemaFingerprint }
+  if (typeof generation !== 'string' || !/^gen1:[0-9a-f]{32}$/.test(generation)) throw new Error('generation unavailable')
+  return { contract: CONTRACT_VERSION, foldIdentity, schemaFingerprint, generation }
 }
 
 // An appendix's own `SET LOCAL search_path = ''` (its `setup`, sent as one command), the
@@ -77,10 +95,6 @@ export async function handshakePreflight(): Promise<Handshake> {
 // A test seam (the integration suite's § 9: a fingerprint change between the preflight and
 // admission); never consulted in production.
 const AFTER_PREFLIGHT = Symbol.for('verre.catalogImport.afterPreflight')
-
-export function sameHandshake(a: Pick<Handshake, 'contract' | 'foldIdentity' | 'schemaFingerprint'>, b: Handshake): boolean {
-  return a.contract === b.contract && a.foldIdentity === b.foldIdentity && a.schemaFingerprint === b.schemaFingerprint
-}
 
 // 🔒 The import hold (plan § 4, § 13 step 8): set CATALOG_IMPORT_HOLD on every serving
 // instance after a restore, and before a deploy that moves sf1 or the fold, until both

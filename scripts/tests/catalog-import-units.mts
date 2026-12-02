@@ -30,7 +30,7 @@ import { VECTORS_PATH, generateVectors, vectorsText } from '../catalog-signing-v
 import { diagnosticText } from '../../lib/catalogImport/ack'
 import { JsonNumber, abvText, jsonInteger, parseDecimal, parseExactJson } from '../../lib/catalogImport/json'
 import { BodyShape, parseAbandonBody, parseBatchBody, parseExpected, parseFinalizeBody, parseOpenBody } from '../../lib/catalogImport/body'
-import { MAX_ERRORS, foldCandidates, plan, planFirst, type PlanResult, type State } from '../../lib/catalogImport/plan'
+import { MAX_ERRORS, foldCandidates, plan, planFirst, untangle, type PlanResult, type RowError, type State } from '../../lib/catalogImport/plan'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 let pass = 0
@@ -337,7 +337,7 @@ console.log('§ 8 exact JSON and decimals')
 console.log('§ 9 the request bodies')
 {
   const ops = { upsert: 2, merge: 0, unmerge: 0, retire: 0, unretire: 0, close: 1 }
-  const open = { session: 'd-2026-12-04-a', contract: 'v1', foldIdentity: 'fold1:x', schemaFingerprint: 'y', dryRun: false, large: false, expected: { batches: 2, rows: 3, ops } }
+  const open = { session: 'd-2026-12-04-a', contract: 'v1', foldIdentity: 'fold1:x', schemaFingerprint: 'y', generation: 'gen1:z', dryRun: false, large: false, expected: { batches: 2, rows: 3, ops } }
   const b = (o: unknown) => Buffer.from(JSON.stringify(o))
   const shape = (fn: () => unknown, label: string) => { try { fn(); ok(false, label) } catch (e) { ok(e instanceof BodyShape, label) } }
   ok(parseOpenBody(b(open)).expected.ops.close === 1, 'a well-formed open parses')
@@ -350,6 +350,11 @@ console.log('§ 9 the request bodies')
   shape(() => parseOpenBody(b({ ...open, large: undefined })), 'open: large missing → malformed')
   ok(parseOpenBody(b({ ...open, schemaFingerprint: 'f'.repeat(5000) })).schemaFingerprint.length === 5000, 'open: a 5,000-character fingerprint parses (the comparison refuses it, not the shape)')
   shape(() => parseOpenBody(b({ ...open, schemaFingerprint: 7 })), 'open: a fingerprint that is not a string → malformed')
+  // The generation is a required pin (amendment A1, ruled 2026-12-02), any string like the others.
+  ok(parseOpenBody(b(open)).generation === 'gen1:z', 'open: the generation is read')
+  shape(() => parseOpenBody(b({ ...open, generation: undefined })), 'open: the generation missing → malformed (required)')
+  shape(() => parseOpenBody(b({ ...open, generation: null })), 'open: the generation null → malformed')
+  ok(parseOpenBody(b({ ...open, generation: 'g'.repeat(500) })).generation.length === 500, 'open: a 500-character generation parses (the comparison refuses it)')
   shape(() => parseOpenBody(b({ ...open, expected: { ...open.expected, batches: 100_001 } })), 'expected: 100,001 batches (past the published maximum) → malformed')
   ok(parseOpenBody(b({ ...open, expected: { batches: 100_000, rows: 100_000_000, ops: { ...open.expected.ops, upsert: 100_000_000 - open.expected.rows + open.expected.ops.upsert } } })).expected.batches === 100_000,
     'expected: exactly the maxima (100,000 batches, 100 million rows) parses')
@@ -710,8 +715,8 @@ console.log('§ 11 the planner: merge, unmerge, retire, unretire, close, late ch
   {
     const r = run([merge('wine', N.WL2, N.W, 0)])
     ok(r.ok && lifecycleOf(r).length === 0, 'a repeated merge into the same survivor: accepted, no transition')
-    expect([up('wine', N.WL2, 0, { eans: [ean('400000000012')] }), merge('wine', N.WL2, N.W, 0)], '1:loser_has_eans',
-      'an EAN given to the loser earlier in the batch, then the same merge repeated: loser_has_eans (the repeat is still checked)')
+    expect([up('wine', N.WL2, 0, { eans: [ean('400000000012')] }), merge('wine', N.WL2, N.W, 0)], '0:loser_has_eans 1:loser_has_eans',
+      'an EAN given to a merged-away wine, then the same merge repeated: both refused (EANs on a wine merged away; the repeat is still checked)')
   }
 
   // shape and existence
@@ -755,6 +760,90 @@ console.log('§ 11 the planner: merge, unmerge, retire, unretire, close, late ch
   expect([merge('wine', N.W, N.W2, 9), merge('year', N.Y1, N.Y2, 0), merge('year', N.YW0, N.Y3, 0), up('wine', N.W, 9, { eans: [] })], 'ok',
     'the wine merge, then its years merged into the survivor\'s, then its EANs cleared')
   expect([merge('year', N.Y1, N.Y2, 0)], '0:merge_cross_wine(into)', 'a year merge across two wines (at the row)')
+  // A wine merged away BEFORE the batch gets no live year and no EANs either (the data side's
+  // review 2026-12-02), judged at batch end.
+  {
+    const E9 = ean('400000000035')
+    expect([lc('unmerge', 'year', N.YW)], '0:loser_has_years', 'a year unmerged under a wine still merged away')
+    expect([lc('unmerge', 'year', N.YW), lc('unmerge', 'wine', N.WL2)], 'ok', '… and its wine unmerged later in the batch: fine at batch end')
+    expect([lc('unmerge', 'wine', N.WL2), lc('unmerge', 'year', N.YW)], 'ok', '… or earlier')
+    expect([lc('unmerge', 'year', N.YW), lc('unmerge', 'wine', N.WL2, 5)], '0:blocked 1:stale(seen)', '… a refused unmerge of the wine after it: blocked by it')
+    expect([lc('unmerge', 'year', N.YW), merge('year', N.YW, N.YW0, 0)], 'ok', '… merged again later in the batch: not live at the end')
+    expect([up('wine', N.WL, 0, { eans: [E9] })], '0:loser_has_eans', 'EANs given to a wine merged away before the batch')
+    expect([up('wine', N.WL, 0, { eans: [] }), up('wine', N.WL, 0, { name: 'renamed' })], 'ok', '… an empty set, or a field update of it: fine (contract § 5.1)')
+    expect([up('wine', N.WL, 0, { eans: [E9] }), lc('unmerge', 'wine', N.WL)], 'ok', '… unmerged later in the batch: fine at batch end')
+    expect([up('wine', N.WL, 0, { eans: [E9] }), lc('unmerge', 'wine', N.WL, 5)], '0:blocked 1:stale(seen)', '… a refused unmerge after it: blocked by it')
+  }
+  // Never `blocked` both ways: a row a batch-end check found blocked by a later row does not
+  // block that later row in turn (before: 0:blocked 1:stale(seen) 1:blocked, each naming the other).
+  expect([merge('wine', N.W, N.W2, 9), up('wine', N.W, 5, { eans: [] })], '0:loser_has_years 0:blocked 1:stale(seen)',
+    'a merge whose EAN check waited on a later refused row clearing the set: blocked by it, and that row not blocked back')
+  // … and that later row keeps its own error even when it is a lifecycle row on the same entity
+  // (whose checks are skipped once its entity is tainted): it is frozen with its errors.
+  expect([lc('unmerge', 'year', N.YW), merge('year', N.YW, N.X1)], '0:blocked 1:unknown_ref(into)',
+    'a year unmerge waiting on a later refused merge of the same year: blocked by it, the merge keeps its own error')
+  expect([lc('unmerge', 'year', N.YW), merge('year', N.YW, N.X1), up('year', N.YW, 0, { abv: 12 })], '0:blocked 1:unknown_ref(into) 2:blocked',
+    '… a later row on that year: blocked (by the first refused row naming it)')
+  // No `blocked` cycle across rounds (Codex delta r1 #5): unmerge Y, a bad edit of Y, merge Y back.
+  // Before: 0 → 2 → 1 → 0. Now the cycle is cut at the row with its own reason: 0 → 2 → 1.
+  {
+    const r = run([lc('unmerge', 'year', N.YW), up('year', N.YW, 0, { abv: 99 }), merge('year', N.YW, N.YW0, 0)])
+    const edges = r.ok ? '' : r.errors.filter(e => e.code === 'blocked').map(e => `${e.pos}→${e.blockedBy}`).join(' ')
+    ok(codes(r) === '0:blocked 1:field_invalid(abv) 2:blocked' && edges === '0→2 2→1', `a three-row dependency is listed without a cycle (${codes(r)}; ${edges})`)
+  }
+  // … and a reason that depended on the waiting row survives (Codex delta r2 #3): the second
+  // unmerge is wrong only while the first applies; the chain is frozen with it.
+  {
+    const r = run([lc('unmerge', 'year', N.YW), lc('unmerge', 'year', N.YW), merge('year', N.YW, N.YW0, 0)])
+    const edges = r.ok ? '' : r.errors.filter(e => e.code === 'blocked').map(e => `${e.pos}→${e.blockedBy}`).join(' ')
+    ok(codes(r) === '0:blocked 1:unmerge_not_merged 2:blocked' && edges === '0→2 2→1', `unmerge, unmerge again, merge back: the chain ends at the second unmerge's own error (${codes(r)}; ${edges})`)
+  }
+  // … also when the chain runs backward first and through a row already forced (Codex delta r3 #1):
+  // A merged into B; give A an EAN, merge B into A (wrong), unmerge A (its year still points at B's).
+  {
+    const r = run([up('wine', N.WL2, 0, { eans: [ean('400000000035')] }), merge('wine', N.W, N.WL2, 9), lc('unmerge', 'wine', N.WL2)])
+    const edges = r.ok ? '' : r.errors.filter(e => e.code === 'blocked').map(e => `${e.pos}→${e.blockedBy}`).join(' ')
+    ok(!r.ok && edges === '0→2 2→1' && r.errors.some(e => e.pos === 1 && e.code === 'ref_merged') && r.errors.some(e => e.pos === 1 && e.code === 'merge_cycle'),
+      `a chain through a backward dependency keeps its root's errors (${codes(r)}; ${edges})`)
+  }
+  // A move that can't take the year out from under a merged wine is no remedy either (Codex delta r4
+  // #1): to another merged-away wine, or to a malformed id; a refused move to a live wine is one.
+  expect([lc('unmerge', 'year', N.YW), up('year', N.YW, 0, { wine: N.WL })], '0:loser_has_years 1:ref_merged(wine) 1:blocked',
+    'a year unmerged, then moved to another merged-away wine: its own error')
+  expect([lc('unmerge', 'year', N.YW), up('year', N.YW, 0, { wine: 'short' })], '0:loser_has_years 1:field_invalid(wine) 1:blocked',
+    '… or to a malformed id: its own error')
+  expect([lc('unmerge', 'year', N.YW), up('year', N.YW, 0, { wine: N.W3, abv: 'x' })], '0:blocked 1:field_invalid(abv)',
+    '… a refused move to a live wine (its abv bad): blocked by it')
+  // A self-merge can't put a year back under a merge, and its error stays listed (Codex delta r3 #2).
+  expect([lc('unmerge', 'year', N.YW), merge('year', N.YW, N.YW)], '0:loser_has_years 1:merge_self(into) 1:blocked',
+    'a year unmerged under a merged wine, then merged into itself: its own error, and merge_self kept')
+  // untangle goes on past a cycle it can't cut (rows refused only by each other, none known).
+  {
+    const b = (pos: number, by: number): RowError => ({ pos, op: 'merge', type: 'year', id: 'x', class: null, code: 'blocked', field: null, message: 'm', blockedBy: by })
+    const own: RowError = { pos: 1, op: 'upsert', type: 'year', id: 'x', class: 'invalid', code: 'field_invalid', field: 'abv', message: 'm' }
+    const out = untangle([b(10, 11), b(11, 10), b(0, 2), b(2, 1), b(1, 0), own])
+    const edges = out.filter(e => e.code === 'blocked').map(e => `${e.pos}→${e.blockedBy}`).join(' ')
+    ok(edges === '10→11 11→10 0→2 2→1', `an uncuttable cycle first, a cuttable one after: the second is still cut (${edges})`)
+  }
+  // A batch-end check is blocked only by a row that could have made it pass (Codex delta r1 #6).
+  expect([up('wine', N.WL, 0, { eans: [ean('400000000035')] }), up('wine', N.W2, 5, { eans: [ean('400000000035')] })], '0:loser_has_eans 1:stale(seen) 1:blocked',
+    'EANs given to a merged-away wine: its own error, never blocked by another wine\'s refused row naming the code')
+  expect([up('wine', N.WL, 0, { eans: [ean('400000000035')] }), up('wine', N.WL, 5, { eans: [ean('400000000035')] })], '0:loser_has_eans 1:stale(seen) 1:blocked',
+    '… nor by a refused row re-sending the same non-empty set (only an empty set could clear it)')
+  expect([lc('unmerge', 'year', N.YW), lc('retire', 'year', N.YW, 5)], '0:loser_has_years 1:stale(seen) 1:blocked',
+    'a year unmerged under a merged wine: its own error, never blocked by a refused RETIRE of it (a retired year is still not merged)')
+  // A wide merge family (120,000 aliases of one wine): the redirect check's walk appends in place,
+  // no copying per alias, no spread into a call (Codex delta r1 #8: two lists of 70,000 threw).
+  {
+    const st = state([])
+    for (let i = 0; i < 120_000; i++) { const x = I(`F${i}`); st.wines.set(x, wine(x, { status: 'linked', linksTo: N.W })[1]) }
+    const rows = [merge('wine', N.W, N.W2, 9)].map(J)
+    const t0 = Date.now()
+    let r: PlanResult | null = null, threw = ''
+    try { r = plan(rows, st) } catch (e) { threw = String(e) }
+    const ms = Date.now() - t0
+    ok(!threw && r !== null && codes(r).includes('loser_has_years') && ms < 10_000, `a merge into a family of 120,000 aliases plans without throwing (${ms} ms${threw ? `, ${threw.slice(0, 60)}` : ''})`)
+  }
   expect([merge('year', N.Y1, N.Y2, 0), merge('wine', N.W, N.W2, 9)], '0:merge_cross_wine(into) 1:blocked 1:loser_has_eans', '… the wine merge after it: its live years blocked by that row, its EAN a violation of its own')
   // Only a row that would move, merge or retire can block those checks: a refused fact edit
   // can't empty a loser or a retiring producer (contract § 4.3, `blocked` = depends on it).

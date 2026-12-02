@@ -60,24 +60,25 @@ export function sameExpected(a: Expected, b: Expected): boolean {
 }
 
 export type OpenBody = {
-  session: string; contract: string; foldIdentity: string; schemaFingerprint: string
+  session: string; contract: string; foldIdentity: string; schemaFingerprint: string; generation: string
   dryRun: boolean; large: boolean; expected: Expected
 }
 
 export function parseOpenBody(body: Buffer): OpenBody {
   const v = parse(body)
   if (!isObject(v)) throw new BodyShape('the body must be an object')
-  onlyKeys(v, ['session', 'contract', 'foldIdentity', 'schemaFingerprint', 'dryRun', 'large', 'expected'], 'the body')
+  onlyKeys(v, ['session', 'contract', 'foldIdentity', 'schemaFingerprint', 'generation', 'dryRun', 'large', 'expected'], 'the body')
   if (typeof v.session !== 'string' || !SESSION_ID.test(v.session)) throw new BodyShape('session must be 1 to 64 of [A-Za-z0-9._-]')
   // Any string: one that differs from our values, whatever its length, is a mismatch (409 with
-  // the live values, contract § 3), never malformed.
-  for (const f of ['contract', 'foldIdentity', 'schemaFingerprint'] as const) {
+  // the live values, contract § 3), never malformed. The generation is REQUIRED like the other
+  // three (amendment A1, ruled 2026-12-02): a pin that may be left out protects nothing.
+  for (const f of ['contract', 'foldIdentity', 'schemaFingerprint', 'generation'] as const) {
     if (typeof v[f] !== 'string') throw new BodyShape(`${f} must be a string`)
   }
   for (const f of ['dryRun', 'large'] as const) if (typeof v[f] !== 'boolean') throw new BodyShape(`${f} must be true or false`)
   return {
     session: v.session, contract: v.contract as string, foldIdentity: v.foldIdentity as string,
-    schemaFingerprint: v.schemaFingerprint as string, dryRun: v.dryRun as boolean, large: v.large as boolean,
+    schemaFingerprint: v.schemaFingerprint as string, generation: v.generation as string, dryRun: v.dryRun as boolean, large: v.large as boolean,
     expected: parseExpected(v.expected),
   }
 }

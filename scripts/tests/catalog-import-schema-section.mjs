@@ -1,5 +1,5 @@
 // § 24 of catalog-schema-integration.mjs: the catalogue import's schema (20261201090000 to
-// 20261201090300), what `migrate diff` and the CHECK snapshot can't see: the report
+// 20261201090300, and the generation of 20261201090600), what `migrate diff` and the CHECK snapshot can't see: the report
 // resolution and its guard, the audit actor, the import records, the journal's guards
 // (a key never changes, a scope never changes, a year moves only between shared wines, a
 // shared wine or year never points at a private one),
@@ -152,8 +152,10 @@ export async function catalogImportSchemaSection({ prisma, ok, rejects, accepts,
 
   console.log('\n24f. The import records: id format, state and close agree, one real session open, never deleted')
   const run = `test.${Date.now().toString(36)}`
-  const sess = (id, dry, extra = '') => `INSERT INTO catalog_import_sessions (id,dry_run,large,expected,open_sha,key_id,pin_contract,pin_fold,pin_fingerprint${extra ? ',' + extra.split('|')[0] : ''})
-    VALUES ('${id}',${dry},false,'{}','${'a'.repeat(64)}','k1','v1','fold1:x','sf1:x'${extra ? ',' + extra.split('|')[1] : ''})`
+  const sess = (id, dry, extra = '') => `INSERT INTO catalog_import_sessions (id,dry_run,large,expected,open_sha,key_id,pin_contract,pin_fold,pin_fingerprint,pin_generation${extra ? ',' + extra.split('|')[0] : ''})
+    VALUES ('${id}',${dry},false,'{}','${'a'.repeat(64)}','k1','v1','fold1:x','sf1:x','gen1:x'${extra ? ',' + extra.split('|')[1] : ''})`
+  await rejects('a session without its generation pin', `INSERT INTO catalog_import_sessions (id,dry_run,large,expected,open_sha,key_id,pin_contract,pin_fold,pin_fingerprint)
+    VALUES ('${run}.g',true,false,'{}','${'a'.repeat(64)}','k1','v1','fold1:x','sf1:x')`, 'pin_generation')
   await rejects('a session id with a slash', sess(`${run}/x`, true), 'catalog_import_sessions_id_check')
   await rejects('an empty session id', sess('', true), 'catalog_import_sessions_id_check')
   await rejects('closed without its close fields', sess(`${run}.c`, true, `state|'closed'`), 'catalog_import_sessions_close_check')
@@ -185,5 +187,32 @@ export async function catalogImportSchemaSection({ prisma, ok, rejects, accepts,
   await rejects('a reserved id deleted', `DELETE FROM catalog_import_reserved_ids WHERE id='${run}.res'`, 'append-only')
   for (const id of [`${run}.d1`, `${run}.d2`]) {
     await prisma.$executeRawUnsafe(`UPDATE catalog_import_sessions SET state='abandoned', close_action='expiry', closed_at=now(), result='{}' WHERE id='${id}'`)
+  }
+
+  console.log('\n24g. The generation (amendment A1): one row, never deleted, a random token changed only by the bump, which waits on the gate')
+  await rejects('a second generation row', `INSERT INTO catalog_generation (one,token,reason) VALUES (false,'${'0'.repeat(32)}','x')`, 'catalog_generation_one_check')
+  await rejects('the generation row deleted', 'DELETE FROM catalog_generation', 'append-only')
+  await rejects('the generation truncated', 'TRUNCATE catalog_generation', 'append-only')
+  await rejects('a token that is not 32 hex digits', `UPDATE catalog_generation SET token = '${'Z'.repeat(32)}'`, 'catalog_generation_token_check')
+  await rejects('a bump without a reason', `SELECT catalog_generation_bump('  ')`, 'name the reason')
+  const g0 = await one('SELECT token FROM catalog_generation')
+  await accepts('a bump', `SELECT catalog_generation_bump('schema 24g drill')`)
+  const g1 = await one(`SELECT token, reason, changed_at > now() - interval '1 minute' AS fresh FROM catalog_generation`)
+  ok(g1.token !== g0.token && /^[0-9a-f]{32}$/.test(g1.token) && g1.reason === 'schema 24g drill' && g1.fresh, 'the bump: a new random token, its reason and time recorded')
+  // Admission, then the gate EXCLUSIVE (a batch's order): every import request in flight commits
+  // before it, and an app transaction holding the gate shared makes it wait too.
+  for (const [lock, who] of [['pg_try_advisory_xact_lock(1986224500, 2)', 'an import request holds admission'], ['pg_advisory_xact_lock_shared(1986224500, 1)', 'an app transaction holds the gate shared']]) {
+    let r = null
+    await prisma.$transaction(async held => {
+      await held.$executeRawUnsafe(`SELECT ${lock}`)
+      try {
+        await prisma.$transaction(async tx => {
+          await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '300ms'`)
+          await tx.$executeRawUnsafe(`SELECT catalog_generation_bump('waits')`)
+        })
+        r = 'went through'
+      } catch (e) { r = /lock timeout|55P03/.test(String(e.message)) ? 'waited' : String(e.message).split('\n').pop() }
+    }, { timeout: 10_000 })
+    ok(r === 'waited', `while ${who}, the bump waits (${r})`)
   }
 }

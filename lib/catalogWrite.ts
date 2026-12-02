@@ -770,7 +770,15 @@ const LINKABLE_STATUSES = ['provisional', 'confirmed', 'archived']
 // (lib/cravings.ts, lib/occurrences.ts and lib/sessionMutation.ts read this
 // module's neighbours, so they are loaded when a purge runs, never at import:
 // no module cycle.)
+// 🔒 A purge never takes a merge pointer with it (ruled 2026-12-02 with the catalog-maintenance
+// side: an unmerge needs the loser, its years and every link it kept). Refused (`PurgeRefused`)
+// before anything is written: a merged-away wine or year, a wine with a merged-away year, and a
+// wine or year a merge points at (its key would refuse the delete anyway). Correct such an entry
+// in place instead. The check is a plain read (a lock on the entries here, before the moments,
+// would invert account deletion's order); every delete below re-checks it, so a merge that
+// commits in between makes the purge roll back (`PurgeRaced`).
 export class PurgeRaced extends Error {}
+export class PurgeRefused extends Error {}
 
 export async function purgeVintage(tx: Prisma.TransactionClient, vintageId: string): Promise<void> {
   await purgeReferences(tx, null, [vintageId])
@@ -784,6 +792,14 @@ export async function purgeProduct(tx: Prisma.TransactionClient, productId: stri
 async function purgeReferences(tx: Prisma.TransactionClient, productId: string | null, vintageIds: string[]): Promise<void> {
   // The staff purge (phase 3's checking tool): under the gate, a staff change.
   assertCatalogGate(tx, 'purge')
+  const [pointer] = await tx.$queryRaw<{ why: string }[]>`
+    SELECT why FROM (
+      SELECT 1 AS o, 'the wine is merged away' AS why FROM wine_products WHERE id = ${productId} AND links_to IS NOT NULL
+      UNION ALL SELECT 2, 'a year is merged away' FROM wine_vintages WHERE id = ANY(${vintageIds}::text[]) AND links_to IS NOT NULL
+      UNION ALL SELECT 3, 'a merge points at the wine' FROM wine_products WHERE links_to = ${productId}
+      UNION ALL SELECT 4, 'a merge points at a year' FROM wine_vintages WHERE links_to = ANY(${vintageIds}::text[])) x
+    ORDER BY o LIMIT 1`
+  if (pointer) throw new PurgeRefused(`not purged: ${pointer.why} (a merge pointer is never purged; correct the entry in place)`)
   await markOrigin(tx, 'staff')
   const { CRAVING_FROM, SAVE_MOMENT, cravingHiddenSql, lockCravings, maturedSavesToCravings } = await import('@/lib/cravings')
   const { bumpLineupRevision } = await import('@/lib/occurrences')
@@ -832,13 +848,17 @@ async function purgeReferences(tx: Prisma.TransactionClient, productId: string |
   // (20261128120000) locks the vintage, then its open report, so the other
   // order deadlocks against a delivery filling that year (Codex 2026-11-28).
   // entity_id has no key, so the order is free otherwise.
+  const mergedSince = async (table: 'wine_vintages' | 'wine_products', id: string) => {
+    const [row] = await tx.$queryRawUnsafe<{ id: string }[]>(`SELECT id FROM ${table} WHERE id = $1`, id)
+    if (row) throw new PurgeRaced('an entry was merged while it was being purged: retry')
+  }
   for (const vintageId of vintageIds) {
-    await tx.$executeRaw`DELETE FROM wine_vintages WHERE id = ${vintageId}`
+    if (!await tx.$executeRaw`DELETE FROM wine_vintages WHERE id = ${vintageId} AND links_to IS NULL`) await mergedSince('wine_vintages', vintageId)
     await tx.$executeRaw`DELETE FROM catalog_review_items WHERE entity_type = 'vintage' AND entity_id = ${vintageId}`
   }
   if (productId) {
     await tx.$executeRaw`DELETE FROM catalog_review_items WHERE entity_type = 'product' AND entity_id = ${productId}`
-    await tx.$executeRaw`DELETE FROM wine_products WHERE id = ${productId}`
+    if (!await tx.$executeRaw`DELETE FROM wine_products WHERE id = ${productId} AND links_to IS NULL`) await mergedSince('wine_products', productId)
     // Its search doc goes with it (the DELETE above holds the product row; a
     // purge writes no other doc). A rebuild racing this re-writes nothing it
     // keeps: its "source gone" delete runs after its upserts.

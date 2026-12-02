@@ -147,8 +147,9 @@ async function simulatedSender(port: number, H: string) {
     return `${d}${(10 - (sum % 10)) % 10}`
   }
   const hs = (await pull('/api/catalog/v1/handshake')).json
+  ok(/^gen1:[0-9a-f]{32}$/.test(hs.generation), `the built server's handshake carries the generation (${hs.generation})`)
   const openBody = (sid: string, expected: Json, dryRun: boolean, extra: Json = {}) =>
-    JSON.stringify({ session: sid, contract: 'v1', foldIdentity: hs.foldIdentity, schemaFingerprint: hs.schemaFingerprint, dryRun, large: false, expected, ...extra })
+    JSON.stringify({ session: sid, contract: 'v1', foldIdentity: hs.foldIdentity, schemaFingerprint: hs.schemaFingerprint, generation: hs.generation, dryRun, large: false, expected, ...extra })
   const countOps = (batches: unknown[][]) => {
     const ops: Record<string, number> = { upsert: 0, merge: 0, unmerge: 0, retire: 0, unretire: 0, close: 0 }
     for (const b of batches) for (const r of b as { op: string }[]) ops[r.op]++
@@ -578,7 +579,7 @@ await withServer(true, async (port) => {
     const sid = `snd.${RUN}`
     const rows = [{ op: 'upsert', type: 'producer', id: `snd${RUN}`.padEnd(21, '_'), seen: null, name: 'Sender Producer', website: 'https://example.org/é' }]
     const expected = { batches: 2, rows: 2, ops: { upsert: 2, merge: 0, unmerge: 0, retire: 0, unretire: 0, close: 0 } }
-    const openBody = JSON.stringify({ session: sid, contract: 'v1', foldIdentity: hs.foldIdentity, schemaFingerprint: hs.schemaFingerprint, dryRun: true, large: false, expected })
+    const openBody = JSON.stringify({ session: sid, contract: 'v1', foldIdentity: hs.foldIdentity, schemaFingerprint: hs.schemaFingerprint, generation: hs.generation, dryRun: true, large: false, expected })
     const o = await send('POST', S, openBody)
     ok(o.status === 200 && o.json.session === sid && o.json.dryRun === true, `POST open (import-dry, a dry run) → 200 (${o.status})`, o.text.slice(0, 300))
     ok((await send('POST', S, openBody, KEY)).json?.error?.code === 'key_scope', 'a pull key on the open → 403 key_scope')

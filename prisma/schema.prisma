@@ -1733,6 +1733,7 @@ model CatalogImportSession {
   pinContract    String               @map("pin_contract") @db.VarChar(16)
   pinFold        String               @map("pin_fold")
   pinFingerprint String               @map("pin_fingerprint")
+  pinGeneration  String               @map("pin_generation")
   openedAt       DateTime             @default(now()) @map("opened_at") @db.Timestamptz(6)
   lastSealedAt   DateTime?            @map("last_sealed_at") @db.Timestamptz(6)
   // 'open' | 'closed' | 'abandoned'; closeAction 'finalize' | 'abandon' | 'expiry'.
@@ -1798,6 +1799,19 @@ model CatalogFeed {
 
   @@index([entityType, entityId, n])
   @@map("catalog_feed")
+}
+
+// The import's generation (amendment A1 to contract v1; migration 20261201090600): ONE row, a
+// random token whose one writer is catalog_generation_bump() (the restore runbook). The
+// handshake's `generation` hashes it with this table's OID and the database timeline
+// (lib/catalogApi/handshake.ts). Never dropped and re-created: a new OID is a new generation.
+model CatalogGeneration {
+  one       Boolean  @id @default(true)
+  token     String   @db.Char(32)
+  changedAt DateTime @default(now()) @map("changed_at") @db.Timestamptz(6)
+  reason    String   @db.VarChar(255)
+
+  @@map("catalog_generation")
 }
 
 // ONE row (`one` = true, CHECK): the last number given out. Nothing is pruned in v1.
