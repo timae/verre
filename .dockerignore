@@ -1,0 +1,34 @@
+# The image's build context (Dockerfile; docs/dev/deployment.md § The image).
+# What the image never reads: leaving it out keeps a docs, mobile or CI change
+# from invalidating the build's cache.
+#
+# ⚠️ `apps` and `scripts/tests` go TOGETHER: most suites import apps/mobile, and
+# the build's type check covers every .ts file in the context. A non-test file
+# that imports apps/ builds in CI but fails here.
+# `patches` holds only mobile's patch; a server-side patch would need its own
+# exception here AND a COPY before the Dockerfile's `npm ci`.
+.git
+.github
+.local
+apps
+docs
+patches
+scripts/tests
+**/*.md
+**/node_modules
+**/.next
+.env*
+# Read by BuildKit and Deplo.io on their own, never by a COPY: an edit to one
+# of them alone must not re-run the build.
+Dockerfile
+.dockerignore
+.deploio.yaml
+.gitignore
+eslint.config.mjs
+# Local only (git-ignored, so never in Deplo.io's clone): keeps a local build
+# the same as Deplo.io's.
+ios
+.expo
+.claude
+*.tsbuildinfo
+**/.DS_Store

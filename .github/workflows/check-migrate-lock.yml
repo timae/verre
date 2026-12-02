@@ -1,0 +1,32 @@
+name: Image /migrate lock
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: migrate-lock-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      # The image installs its migration tooling (/migrate: the Prisma CLI,
+      # dotenv, the S3 client) from deploy/migrate/'s own manifest and lock.
+      # Fail unless every package in that lock is in the root lock with the
+      # same name, version and integrity, so a dependency bump that forgets to
+      # re-derive it (`node scripts/check-migrate-lock.mjs --write`) can't ship
+      # a CLI the rest of CI never tested. The script runs its own negative
+      # control first.
+      #
+      # No npm ci needed: a dependency-free Node script reading two JSON files.
+      - name: Check the /migrate lock against the root lock
+        run: node scripts/check-migrate-lock.mjs
