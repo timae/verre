@@ -152,9 +152,18 @@ export async function loadEntries(links: CatalogLink[], db: Db = prisma): Promis
     if (r.kind === 'p') products.set(r.id, r as ProductRow)
     else vintages.set(r.id, r as VintageRow)
   }
+  const fetchProducts = async (ids: string[]) =>
+    db.$queryRawUnsafe<ProductRow[]>(`SELECT ${PRODUCT_COLS} FROM ${PRODUCT_FROM} WHERE wp.id = ANY($1) AND ${SHARED}`, ids)
+  // A stored year whose CURRENT wine is not the stored one (a year the catalogue moved since:
+  // the copy kept in a guest moment's cache; a record row moves with its year by the key's
+  // ON UPDATE CASCADE) needs that wine too (catalogue import plan § 7.5).
+  const yearWines = [...new Set([...pairs.values()].flatMap(({ p, v }) => {
+    const raw = v ? vintages.get(v) : undefined
+    return raw && raw.product_id !== p && !products.has(raw.product_id) ? [raw.product_id] : []
+  }))]
+  if (yearWines.length) for (const r of await fetchProducts(yearWines)) products.set(r.id, r)
   // Follow the merges, only where a row is a tombstone.
-  const effProduct = await followMerges('wine_products', [...products.values()], products, db, async (ids) =>
-    db.$queryRawUnsafe<ProductRow[]>(`SELECT ${PRODUCT_COLS} FROM ${PRODUCT_FROM} WHERE wp.id = ANY($1) AND ${SHARED}`, ids))
+  const effProduct = await followMerges('wine_products', [...products.values()], products, db, fetchProducts)
   const effVintage = await followMerges('wine_vintages', [...vintages.values()], vintages, db, async (ids) =>
     db.$queryRawUnsafe<VintageRow[]>(`SELECT v.id, v.product_id, v.year, ${vintageAbvSql('v')} AS abv, v.grapes, v.grapes_override, v.status FROM wine_vintages v WHERE v.id = ANY($1)`, ids))
   const mergedProducers = [...new Set([...products.values()].filter(p => p.producer_status === 'linked').map(p => p.producer_id))]
@@ -164,7 +173,12 @@ export async function loadEntries(links: CatalogLink[], db: Db = prisma): Promis
     for (const r of await db.$queryRawUnsafe<{ id: string; name: string }[]>(`SELECT id, name FROM producers WHERE id = ANY($1)`, [...new Set(effProducer.values())])) producerNames.set(r.id, r.name)
   }
   for (const [key, { p, v }] of pairs) {
-    const product = products.get(effProduct.get(p) ?? p)
+    // A moved year: its current wine (resolved) differs from the stored wine (resolved), so the
+    // entry follows the year, also when the stored wine is gone (purged).
+    const raw = v ? vintages.get(v) : undefined
+    const stored = effProduct.get(p) ?? p
+    const current = raw ? effProduct.get(raw.product_id) ?? raw.product_id : stored
+    const product = products.get(current !== stored && products.has(current) ? current : stored)
     if (!product) continue
     const vintage = v ? vintages.get(effVintage.get(v) ?? v) : undefined
     const producerId = effProducer.get(product.producer_id) ?? product.producer_id
@@ -188,6 +202,49 @@ export async function loadEntries(links: CatalogLink[], db: Db = prisma): Promis
     })
   }
   return out
+}
+
+// The entries of a guest moment's cached line-up for its live overlay (catalogue import plan
+// § 7.5): ONE read-only REPEATABLE READ snapshot, so a read overlapping a delivery (a move and a
+// merge) never mixes the two states. A failure answers no entries: the cached snapshot stands.
+// 🔒 Read ONCE per catalogue state, not once per poll (review 2026-12-02: a transaction per
+// guest poll, every 5 s per viewer, held a pool connection each): the result is kept per set of
+// link pairs together with the change journal's counter read IN the same snapshot, and reused
+// while the counter (one primary-key read, no transaction) has not moved. Every committed change
+// to what an entry shows (the five tables, the alcohol reports) is journalled and moves it, so a
+// reuse is exact. Shared by every moment with the same pairs; the oldest of 200 sets goes first.
+// Callers must not mutate the returned map or its entries.
+const GUEST_MEMO_SETS = 200
+const guestMemo = ((globalThis as unknown as Record<symbol, Map<string, { n: bigint; entries: Map<string, CatalogEntry> }>>)[Symbol.for('verre.catalogEntries.guestMemo')] ??= new Map())
+
+export async function loadEntriesConsistent(links: CatalogLink[]): Promise<Map<string, CatalogEntry>> {
+  if (!links.some(l => l.productId)) return new Map()
+  const key = [...new Set(links.filter(l => typeof l.productId === 'string' && l.productId).map(l => entryKey(l.productId as string, l.vintageId)))].sort().join(' ')
+  const held = guestMemo.get(key)
+  if (held) {
+    const now = await prisma.$queryRaw<{ n: bigint }[]>`SELECT n FROM catalog_feed_counter WHERE one`.then(r => r[0]?.n ?? null, () => null)
+    if (now !== null && now === held.n) {
+      guestMemo.delete(key)
+      guestMemo.set(key, held)
+      return held.entries
+    }
+  }
+  try {
+    const read = await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY')
+      const [c] = await tx.$queryRaw<{ n: bigint }[]>`SELECT n FROM catalog_feed_counter WHERE one`
+      return { n: c?.n ?? null, entries: await loadEntries(links, tx) }
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 10_000, maxWait: 2_000 })
+    if (read.n !== null) {
+      guestMemo.delete(key)
+      guestMemo.set(key, { n: read.n, entries: read.entries })
+      if (guestMemo.size > GUEST_MEMO_SETS) guestMemo.delete(guestMemo.keys().next().value as string)
+    }
+    return read.entries
+  } catch (err) {
+    console.error('[catalog] the live entries of a guest line-up were not read, serving the cached snapshot:', err)
+    return new Map()
+  }
 }
 
 // Tombstones among `held` → their survivors (fetched into `into`). Returns

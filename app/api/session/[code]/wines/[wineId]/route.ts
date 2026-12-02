@@ -18,7 +18,7 @@ import { beforeBottleDelete, afterRelink } from '@/lib/cravings'
 import { bumpBottleVersions } from '@/lib/ratingVersions'
 import { reconcileLineup, lockOccurrence, relinkOccurrence, editOccurrenceNotes, withSnapshot, recordLineup, projectLineup, renumber, readOccurrence } from '@/lib/occurrences'
 import type { WineMeta, SessionMeta } from '@/lib/session'
-import { buildWineEcho } from '@/lib/sessionState'
+import { buildWineEcho, markRedisOnly } from '@/lib/sessionState'
 
 // The target bottle under the contract's locks, and the caller's power over it
 // (host / cohost: any bottle; provider: only its own). In a Postgres-backed
@@ -153,7 +153,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx) {
         return next
       })
       if (isMutateReject(out)) throw refuse(404, out.reject)
-      return { lineup: out, revision: null }
+      return { lineup: markRedisOnly(out), revision: null }
     }, async (ctx, r) => { if (r.revision !== null) await projectLineup(ctx.fence!, r.lineup, r.revision) }).then(r => r.lineup)
   } catch (err) {
     return contractFailure(err, c, { label: 'wine-edit' })

@@ -129,6 +129,39 @@ jobs:
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
 
+      # The catalogue change journal (catalogue import, 20261201090300): what every
+      # trigger kind writes, coalescing and causal order, origins, purges, an import's
+      # receipt, and the numbering at COMMIT under concurrency (commit order, a held
+      # counter, no gap after a rollback, refusal above READ COMMITTED). Plain `pg`
+      # clients: the concurrency cases order several connections' COMMITs by hand.
+      - name: Catalogue change journal
+        run: npx tsx scripts/tests/catalog-feed-integration.mts
+        env:
+          DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
+
+      # The catalogue import + pull API, pure units: the three SQL texts pinned by sha256
+      # (the contract's appendices A and B, the fold identity), the signing vectors both
+      # ways (docs/dev/catalog-import-signing-vectors.json equals a fresh generation; the
+      # verifier accepts each and refuses every cross-pairing), the verifier's refusals,
+      # the key config, the pull's query parsing and wire allow-lists.
+      - name: Catalogue API units
+        run: npx tsx scripts/tests/catalog-import-units.mts
+
+      # The pull and the import against a real Postgres + Redis (routes in-process, the
+      # preload's request line supplied through its AsyncLocalStorage, every request signed):
+      # the read-only snapshot, the handshake = appendix A + the fold query run directly, auth
+      # and the pull limit, the feed, entities, the digest = appendix B run directly, purged;
+      # sessions and their precedence, admission and the gate, the ordered executor, every
+      # lifecycle op, bottles and saves follow, guest moments, and the grouped executor
+      # against the row-by-row one (a differential).
+      - name: Catalogue API (pull + import)
+        run: npx tsx scripts/tests/catalog-import-integration.mts
+        timeout-minutes: 5
+        env:
+          DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
+          REDIS_URL: redis://localhost:6379
+          AUTH_SECRET: ci-only-catalog-import-secret-0123456789
+
       # Run via tsx: this suite imports lib/staffRole.ts so it exercises the
       # REAL revokeStaffRoleAs and its advisory lock. A raw `DELETE FROM
       # staff_roles` would test only the DB trigger and would report the
@@ -427,6 +460,22 @@ jobs:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
           REDIS_URL: redis://localhost:6379
           AUTH_SECRET: ci-only-moment-link-web-secret-0123456789
+
+      # The catalogue API against the BUILT server started as the image starts it
+      # (`node --require lib-node/raw-target.cjs server.js`) over raw HTTP: every target
+      # spelling verifies only against its own bytes (a bare `?` and none, escape case,
+      # duplicate keys, query order, the host's case and port), client headers can't stand
+      # in for the request line, the proxy leaves the machine routes alone, and the same
+      # build without the preload answers 401; then a simulated sender: a real delivery and
+      # its feed echo, merge then unmerge, replays, a dropped answer, every refusal code, a
+      # resync after cursor_expired, the pull limit. 🔒 Part of every Next upgrade.
+      - name: Catalogue API (signed requests against the built server)
+        run: npx tsx scripts/tests/catalog-import-sender.mts
+        timeout-minutes: 5
+        env:
+          DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
+          REDIS_URL: redis://localhost:6379
+          AUTH_SECRET: ci-only-catalog-import-secret-0123456789
 
     services:
       # The add-flow suite drives lib/session.ts's real Redis→Postgres wine

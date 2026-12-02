@@ -26,6 +26,7 @@ import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { modelChangeExpandSection } from './model-change-expand-section.mjs'
+import { catalogImportSchemaSection } from './catalog-import-schema-section.mjs'
 
 const prisma = createPrismaClient()
 let pass = 0
@@ -187,11 +188,16 @@ async function abvSettleSection() {
     ('test_vAS3','test_wpAS',2020,'confirmed',13)`)
   // vAS1: an open report, an earlier resolved one, a user-mint item. vAS2: an open
   // report. vAS3: an open report on a year that already has a value (by hand).
-  await prisma.$executeRawUnsafe(`INSERT INTO catalog_review_items (entity_type,entity_id,reason,abv,reported_by,resolved_at,resolved_by) VALUES
-    ('vintage','test_vAS1','user-abv',13.5,900970,NULL,NULL),
-    ('vintage','test_vAS1','user-abv',12,900970,'2026-01-01T00:00:00Z',900971),
-    ('vintage','test_vAS2','user-abv',11,900971,NULL,NULL),
-    ('vintage','test_vAS3','user-abv',14,900970,NULL,NULL)`)
+  // An alcohol report starts open (the report guard, 20261201090000): the earlier
+  // one is opened, then closed by hand, before the open one on the same year.
+  await prisma.$executeRawUnsafe(`INSERT INTO catalog_review_items (entity_type,entity_id,reason,abv,reported_by) VALUES
+    ('vintage','test_vAS1','user-abv',12,900970)`)
+  await prisma.$executeRawUnsafe(`UPDATE catalog_review_items SET resolved_at = '2026-01-01T00:00:00Z', resolved_by = 900971, resolution = 'staff'
+    WHERE entity_id = 'test_vAS1' AND reason = 'user-abv' AND resolved_at IS NULL`)
+  await prisma.$executeRawUnsafe(`INSERT INTO catalog_review_items (entity_type,entity_id,reason,abv,reported_by) VALUES
+    ('vintage','test_vAS1','user-abv',13.5,900970),
+    ('vintage','test_vAS2','user-abv',11,900971),
+    ('vintage','test_vAS3','user-abv',14,900970)`)
   await prisma.$executeRawUnsafe(`INSERT INTO catalog_review_items (entity_type,entity_id,reason) VALUES ('vintage','test_vAS1','user-mint')`)
   const open = async () => {
     const r = await q(`SELECT entity_id || ':' || reason AS k FROM catalog_review_items WHERE entity_id LIKE 'test_vAS%' AND resolved_at IS NULL`)
@@ -256,8 +262,8 @@ async function abvSettleSection() {
   const trg = await q(`SELECT t.tgname, pg_get_triggerdef(t.oid) AS def, p.proconfig, p.prosecdef
     FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid WHERE t.tgrelid = 'wine_vintages'::regclass AND NOT t.tgisinternal ORDER BY t.tgname`)
   const mine = Array.isArray(trg) ? trg.find(t => t.tgname === 'wine_vintages_abv_settles_report') : null
-  ok(Array.isArray(trg) && trg.map(t => t.tgname).join(',') === 'wine_vintages_abv_settles_report,wine_vintages_touch_updated_at',
-    `the triggers on wine_vintages are these two (a new one changes the catalogue-maintenance side's schema fingerprint: tell them) (${Array.isArray(trg) ? trg.map(t => t.tgname).join(',') : JSON.stringify(trg)})`)
+  ok(Array.isArray(trg) && trg.map(t => t.tgname).join(',') === 'wine_vintages_abv_settles_report,wine_vintages_before_update,wine_vintages_feed_delete,wine_vintages_feed_insert,wine_vintages_feed_update,wine_vintages_no_truncate,wine_vintages_redirect_shared',
+    `the triggers on wine_vintages are the settle, the guard, the journal's three, the TRUNCATE refusal and the shared-redirect guard (a new one changes the catalogue-maintenance side's schema fingerprint: tell them) (${Array.isArray(trg) ? trg.map(t => t.tgname).join(',') : JSON.stringify(trg)})`)
   ok(mine?.def === 'CREATE TRIGGER wine_vintages_abv_settles_report AFTER UPDATE OF abv ON public.wine_vintages FOR EACH ROW WHEN (((old.abv IS NULL) AND (new.abv IS NOT NULL))) EXECUTE FUNCTION catalog_abv_report_settle()'
      && (mine.proconfig ?? []).includes('search_path=pg_catalog, public') && mine.prosecdef === false,
     `its shape: AFTER UPDATE OF abv, per row, NULL to a value only; the function's search_path pinned, run as the caller (${mine ? JSON.stringify([mine.def, mine.proconfig, mine.prosecdef]) : 'missing'})`)
@@ -425,9 +431,9 @@ async function main() {
   // a bare INSERT would fail at COMMIT rather than here.
   await prisma.$transaction(async tx => {
     await tx.$executeRawUnsafe(
-      `INSERT INTO wine_products (id,name,category,region,scope,status,grapes,curator_locked)
+      `INSERT INTO wine_products (id,name,category,region,scope,status,grapes)
        VALUES ('test_wWs1', E'\\u00a0Padded\\tProduct\\u00a0', 'wine', E'\\u00a0Chianti  Classico\\u00a0',
-               'shared', 'provisional', ARRAY[E'\\u00a0Grüner\\u00a0Veltliner\\u00a0', E'Cabernet  Sauvignon'], '{}')`)
+               'shared', 'provisional', ARRAY[E'\\u00a0Grüner\\u00a0Veltliner\\u00a0', E'Cabernet  Sauvignon'])`)
     await tx.$executeRawUnsafe(
       `INSERT INTO product_producers (product_id,producer_id,role) VALUES ('test_wWs1','test_pA','lead')`)
   })
@@ -442,12 +448,12 @@ async function main() {
   // a bare INSERT is the right shape here (and the named constraint in each
   // expectation proves it failed for the intended reason, not the missing lead).
   await rejects('a tab-only PRODUCT name',
-    `INSERT INTO wine_products (id,name,category,scope,status,grapes,curator_locked)
-     VALUES ('test_wWs2',E'\\t','wine','shared','provisional','{}','{}')`,
+    `INSERT INTO wine_products (id,name,category,scope,status,grapes)
+     VALUES ('test_wWs2',E'\\t','wine','shared','provisional','{}')`,
     'wine_products_name_not_blank_check')
   await rejects('an NBSP-only PRODUCT region',
-    `INSERT INTO wine_products (id,name,category,region,scope,status,grapes,curator_locked)
-     VALUES ('test_wWs3','Real','wine',E'\\u00a0','shared','provisional','{}','{}')`,
+    `INSERT INTO wine_products (id,name,category,region,scope,status,grapes)
+     VALUES ('test_wWs3','Real','wine',E'\\u00a0','shared','provisional','{}')`,
     'wine_products_region_not_blank_check')
 
   await prisma.$executeRawUnsafe(
@@ -523,12 +529,7 @@ async function main() {
   console.log('\n3. Arrays are NOT NULL (a NULL array is permanently unenrichable)')
   await rejects('NULL grapes', `UPDATE wine_products SET grapes=NULL WHERE id='test_wA'`,
     '23502')
-  await rejects('NULL curator_locked on wine_products',
-    `UPDATE wine_products SET curator_locked=NULL WHERE id='test_wA'`,
-    '23502')
-  await rejects('NULL curator_locked on producers',
-    `UPDATE producers SET curator_locked=NULL WHERE id='test_pA'`,
-    '23502')
+  // (curator_locked was dropped, 20261201090500: § 24 checks it is gone.)
 
   console.log('\n4. scope has NO default — an omitted scope fails loudly')
   // ⚠️ Assert on the SQLSTATE, not on prose. A loose expectation ('scope')
@@ -541,8 +542,11 @@ async function main() {
   await rejects('a product with no scope',
     `INSERT INTO wine_products (id,name,status) VALUES ('test_noscope','X','confirmed')`,
     '23502')
+  // An INSERT: an UPDATE of scope is refused first by the guard (a scope never
+  // changes, 20261201090300, § 24); the CHECK still fires at the row, before the
+  // deferred lead trigger.
   await rejects('an unknown scope value',
-    `UPDATE wine_products SET scope='public' WHERE id='test_wA'`,
+    `INSERT INTO wine_products (id,name,status,scope) VALUES ('test_badscope','X','confirmed','public')`,
     'wine_products_scope_check')
 
   console.log('\n5. Exactly one lead — at most one')
@@ -1067,6 +1071,10 @@ async function main() {
 
   console.log('\n23. A year that gets its alcohol settles its open report (20261128120000)')
   await abvSettleSection()
+
+  await reset()
+  console.log('\n24. The catalogue import: report resolution, audit actor, import records, the journal\'s guards (20261201090000 to 20261201090300)')
+  await catalogImportSchemaSection({ prisma, ok, rejects, accepts, raw, makeProduct })
 
   await reset()
   console.log(`\n${pass} passed, ${failures.length} failed`)

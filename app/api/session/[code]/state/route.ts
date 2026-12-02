@@ -55,7 +55,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ code
 
   const [metaR, winesR, ratingsR] = await Promise.allSettled([
     buildMetaView(c, meta, caller, viewerUserIdFrom(session), identities),
-    buildWinesView(c, meta, caller, identities, wines),
+    buildWinesView(c, meta, caller, identities, wines, { mode: served.mode }),
     buildRatingsView(c, identities, caller.id),
   ])
   for (const [name, r] of [['meta', metaR], ['wines', winesR], ['ratings', ratingsR]] as const) {

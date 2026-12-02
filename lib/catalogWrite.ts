@@ -1,6 +1,6 @@
 import { nanoid } from 'nanoid'
 import { prisma } from '@/lib/prisma'
-import type { Prisma } from '@prisma/client'
+import { Prisma } from '@prisma/client'
 import { scrub, cleanUrl, cleanCountry } from '@/lib/textSafe'
 import { assertCatalogGate, markOrigin } from '@/lib/catalogLock'
 
@@ -715,9 +715,12 @@ export async function resolveCatalogLink(
     const family = await resolveEffectiveIds('wine_products', parents, db)
     if (parents.some(id => family.get(id) !== product!.id)) throw deny('vintage belongs to a different wine')
   }
-  // The stored pair is the year's RAW parent with the year: storage-valid by
-  // the composite key (normally the effective wine itself).
-  return { productId: vintage.product_id, vintageId: vintage.id }
+  // 🔒 The effective year must be a year OF the effective wine (contract § 5.3:
+  // a bottle linked while a merge stands is linked to the SURVIVOR, so an unmerge
+  // never carries it back). A year unmerged on its own while its wine stays merged
+  // is still a live year of the loser: a pick of it is the one denial.
+  if (vintage.product_id !== product.id) throw deny('effective vintage is not a year of the effective wine')
+  return { productId: product.id, vintageId: vintage.id }
 }
 
 // `archived` is deliberately linkable: a discontinued entry keeps working for
@@ -931,27 +934,43 @@ function noteWords(tx: Prisma.TransactionClient, words: string[]): void {
 
 // (4) of the row rule: ONE statement each, computed from the rows as this
 // transaction now sees them. Upserts, so a re-index (phase 3) is the same call.
+// Set-based (the catalogue import re-indexes many at once, build plan § 6.7); the
+// single-id forms are wrappers.
 export async function indexProducer(tx: Prisma.TransactionClient, producerId: string): Promise<void> {
-  const rows = await tx.$queryRaw<{ words: string[] }[]>`
-    INSERT INTO catalog_search_producer_docs (producer_id, tsv)
-    SELECT p.id, array_to_tsvector(public.catalog_search_words_v1(p.name_folded)) FROM producers p WHERE p.id = ${producerId}
-    ON CONFLICT (producer_id) DO UPDATE SET tsv = EXCLUDED.tsv
-    RETURNING tsvector_to_array(tsv) AS words`
-  noteWords(tx, rows[0]?.words ?? [])
+  await indexProducers(tx, [producerId])
 }
 
 export async function indexProduct(tx: Prisma.TransactionClient, productId: string): Promise<void> {
+  await indexProducts(tx, [productId])
+}
+
+export async function indexProducers(tx: Prisma.TransactionClient, producerIds: string[]): Promise<void> {
+  if (!producerIds.length) return
+  const rows = await tx.$queryRaw<{ words: string[] }[]>`
+    INSERT INTO catalog_search_producer_docs (producer_id, tsv)
+    SELECT p.id, array_to_tsvector(public.catalog_search_words_v1(p.name_folded)) FROM producers p
+     WHERE p.id = ANY(${[...new Set(producerIds)].sort()}::text[]) ORDER BY p.id
+    ON CONFLICT (producer_id) DO UPDATE SET tsv = EXCLUDED.tsv
+    RETURNING tsvector_to_array(tsv) AS words`
+  noteWords(tx, rows.flatMap(r => r.words))
+}
+
+// A product's doc: its stored LEAD producer's words, that lead's effective survivor's when the
+// lead is a tombstone (links_to followed like resolveEffectiveIds: at most 10 hops, stop on a
+// revisit), its name and region. A product without a lead gets no doc.
+export async function indexProducts(tx: Prisma.TransactionClient, productIds: string[]): Promise<void> {
+  if (!productIds.length) return
   const rows = await tx.$queryRaw<{ words: string[] }[]>`
     WITH RECURSIVE lead AS (
-      SELECT pr.id, pr.name_folded, pr.links_to FROM product_producers pp JOIN producers pr ON pr.id = pp.producer_id
-       WHERE pp.product_id = ${productId} AND pp.role = 'lead'
-    ), walk(id, links_to, depth, path) AS (
-      SELECT id, links_to, 0, ARRAY[id::text] FROM lead
+      SELECT pp.product_id, pr.id, pr.name_folded, pr.links_to FROM product_producers pp JOIN producers pr ON pr.id = pp.producer_id
+       WHERE pp.product_id = ANY(${[...new Set(productIds)].sort()}::text[]) AND pp.role = 'lead'
+    ), walk(product_id, id, links_to, depth, path) AS (
+      SELECT product_id, id, links_to, 0, ARRAY[id::text] FROM lead
       UNION ALL
-      SELECT p.id, p.links_to, w.depth + 1, w.path || p.id::text
+      SELECT w.product_id, p.id, p.links_to, w.depth + 1, w.path || p.id::text
         FROM walk w JOIN producers p ON p.id = w.links_to
        WHERE w.depth < 10 AND p.id::text <> ALL(w.path)
-    ), eff AS (SELECT id FROM walk ORDER BY depth DESC LIMIT 1),
+    ), eff AS (SELECT DISTINCT ON (product_id) product_id, id FROM walk ORDER BY product_id, depth DESC),
     doc AS (
       SELECT wp.id AS product_id,
              public.catalog_search_words_v1(lead.name_folded) AS producer_words,
@@ -959,19 +978,25 @@ export async function indexProduct(tx: Prisma.TransactionClient, productId: stri
                   ELSE public.catalog_search_words_v1(sv.name_folded) END AS survivor_words,
              public.catalog_search_words_v1(wp.name_folded) AS name_words,
              public.catalog_search_words_v1(wp.region_folded) AS region_words
-        FROM wine_products wp CROSS JOIN lead LEFT JOIN eff ON true LEFT JOIN producers sv ON sv.id = eff.id
-       WHERE wp.id = ${productId}
+        FROM lead JOIN wine_products wp ON wp.id = lead.product_id
+        LEFT JOIN eff ON eff.product_id = lead.product_id LEFT JOIN producers sv ON sv.id = eff.id
     )
     INSERT INTO catalog_search_docs (product_id, producer_words, survivor_words, name_words, region_words, tsv_name, tsv)
     SELECT product_id, producer_words, survivor_words, name_words, region_words,
            array_to_tsvector(producer_words || survivor_words || name_words),
            array_to_tsvector(producer_words || survivor_words || name_words || region_words)
-      FROM doc
+      FROM doc ORDER BY product_id
     ON CONFLICT (product_id) DO UPDATE SET
       producer_words = EXCLUDED.producer_words, survivor_words = EXCLUDED.survivor_words, name_words = EXCLUDED.name_words,
       region_words = EXCLUDED.region_words, tsv_name = EXCLUDED.tsv_name, tsv = EXCLUDED.tsv
     RETURNING tsvector_to_array(tsv) AS words`
-  noteWords(tx, rows[0]?.words ?? [])
+  noteWords(tx, rows.flatMap(r => r.words))
+}
+
+// A transaction that rolled back to a savepoint after writing docs (the import's refused
+// apply, a dry run): the words those docs brought are never published.
+export function discardSearchWords(tx: Prisma.TransactionClient): void {
+  pendingWords.delete(tx)
 }
 
 // 🔒 The word list is kept LOOSELY: it never decides whether a wine is found,
@@ -1019,4 +1044,268 @@ export async function publishSearchWords(tx: Prisma.TransactionClient | null | u
   if (!set) return
   pendingWords.delete(tx)
   await addWords([...set]).catch(err => console.error('[catalog-search] new words not published (a typo lookup until the next rebuild)', err))
+}
+
+// ── The catalogue import's writers (contract v1 § 5; build plan § 6.4) ──────
+//
+// 🔒 Called ONLY by the import's executor (lib/catalogImport/execute.ts), inside a batch's
+// transaction that holds the gate EXCLUSIVELY and has set the import origin for the row being
+// written (the journal's triggers read it). Each writes exactly what the planner accepted, as
+// sent (nothing normalised, no find-or-create), and lets the database's checks back the
+// planner up: a violation here is the batch's `check_failed`. Status: a create lands
+// `confirmed` and shared; an update confirms a `provisional` entry and changes no other status.
+
+export type ImportLink = { id: string; role: 'lead' | 'collaborator' }
+
+const CONFIRM = Prisma.sql`status = CASE WHEN status = 'provisional' THEN 'confirmed' ELSE status END`
+
+function setList(fields: Record<string, unknown>, columns: Record<string, { col: string; cast?: string }>): Prisma.Sql[] {
+  const out: Prisma.Sql[] = []
+  for (const [f, v] of Object.entries(fields)) {
+    if (v === undefined) continue
+    const c = columns[f]
+    if (!c) throw new Error(`catalogue import: no column for ${f}`)
+    out.push(c.cast ? Prisma.sql`${Prisma.raw(c.col)} = ${v}::${Prisma.raw(c.cast)}` : Prisma.sql`${Prisma.raw(c.col)} = ${v}`)
+  }
+  return out
+}
+
+const PRODUCER_COLUMNS = { name: { col: 'name' }, country: { col: 'country' }, region: { col: 'region' }, website: { col: 'website' } }
+const WINE_COLUMNS = {
+  name: { col: 'name' }, category: { col: 'category' }, style: { col: 'style' }, colour: { col: 'colour' },
+  sparkling: { col: 'sparkling' }, abv: { col: 'abv', cast: 'numeric' }, grapes: { col: 'grapes', cast: 'text[]' },
+  region: { col: 'region' }, country: { col: 'country' }, description: { col: 'description' }, vinification: { col: 'vinification' },
+}
+const YEAR_COLUMNS = {
+  wine: { col: 'product_id' }, year: { col: 'year', cast: 'int' }, abv: { col: 'abv', cast: 'numeric' },
+  grapes: { col: 'grapes', cast: 'text[]' }, grapesOverride: { col: 'grapes_override' },
+}
+
+export async function importWriteProducer(tx: Prisma.TransactionClient, t: {
+  id: string; create: boolean; fields: { name?: string; country?: string | null; region?: string | null; website?: string | null }
+}): Promise<void> {
+  assertCatalogGate(tx, 'importWriteProducer')
+  const f = t.fields
+  if (t.create) {
+    await tx.$executeRaw`INSERT INTO producers (id, name, country, region, website, status)
+      VALUES (${t.id}, ${f.name}, ${f.country ?? null}, ${f.region ?? null}, ${f.website ?? null}, 'confirmed')`
+    return
+  }
+  const sets = setList(f, PRODUCER_COLUMNS)
+  await tx.$executeRaw`UPDATE producers SET ${Prisma.join([...sets, CONFIRM], ', ')} WHERE id = ${t.id}`
+}
+
+export async function importWriteWine(tx: Prisma.TransactionClient, t: {
+  id: string; create: boolean; fields: Record<string, unknown>; producers: { before: ImportLink[]; after: ImportLink[] } | null
+}): Promise<void> {
+  assertCatalogGate(tx, 'importWriteWine')
+  const f = t.fields as { name?: string; category?: string; style?: string | null; colour?: string | null; sparkling?: boolean
+    abv?: string | null; grapes?: string[]; region?: string | null; country?: string | null; description?: string | null; vinification?: string | null }
+  if (t.create) {
+    await tx.$executeRaw`INSERT INTO wine_products (id, name, category, style, colour, sparkling, abv, grapes, region, country,
+        description, vinification, scope, status)
+      VALUES (${t.id}, ${f.name}, ${f.category ?? 'wine'}, ${f.style ?? null}, ${f.colour ?? null}, ${f.sparkling ?? false},
+        ${f.abv ?? null}::numeric, ${f.grapes ?? []}::text[], ${f.region ?? null}, ${f.country ?? null}, ${f.description ?? null},
+        ${f.vinification ?? null}, ${SHARED_SCOPE}, 'confirmed')`
+  } else {
+    const sets = setList(f, WINE_COLUMNS)
+    await tx.$executeRaw`UPDATE wine_products SET ${Prisma.join([...sets, CONFIRM], ', ')} WHERE id = ${t.id}`
+  }
+  if (!t.producers) return
+  // The set at its row: removed pairs go, the old lead is demoted BEFORE a new one is promoted
+  // (the one-lead index is immediate; the at-least-one-lead check is deferred), added pairs
+  // are inserted.
+  const { before, after } = t.producers
+  const removed = before.filter(b => !after.some(a => a.id === b.id)).map(b => b.id)
+  const demoted = after.filter(a => a.role === 'collaborator' && before.some(b => b.id === a.id && b.role === 'lead')).map(a => a.id)
+  const promoted = after.filter(a => a.role === 'lead' && before.some(b => b.id === a.id && b.role === 'collaborator')).map(a => a.id)
+  const added = after.filter(a => !before.some(b => b.id === a.id))
+  if (removed.length) await tx.$executeRaw`DELETE FROM product_producers WHERE product_id = ${t.id} AND producer_id = ANY(${removed}::text[])`
+  if (demoted.length) await tx.$executeRaw`UPDATE product_producers SET role = 'collaborator' WHERE product_id = ${t.id} AND producer_id = ANY(${demoted}::text[])`
+  if (promoted.length) await tx.$executeRaw`UPDATE product_producers SET role = 'lead' WHERE product_id = ${t.id} AND producer_id = ANY(${promoted}::text[])`
+  if (added.length) {
+    await tx.$executeRaw`INSERT INTO product_producers (product_id, producer_id, role)
+      SELECT ${t.id}, x.p, x.r FROM unnest(${added.map(a => a.id)}::text[], ${added.map(a => a.role)}::text[]) AS x(p, r)`
+  }
+}
+
+// A year: its fields; a changed `wine` MOVES it (same id; the two year keys' ON UPDATE CASCADE
+// moves the bottles and saves linked to it in the same statement).
+export async function importWriteYear(tx: Prisma.TransactionClient, t: {
+  id: string; create: boolean; fields: { wine?: string; year?: number | null; abv?: string | null; grapes?: string[]; grapesOverride?: boolean }
+}): Promise<void> {
+  assertCatalogGate(tx, 'importWriteYear')
+  const f = t.fields
+  if (t.create) {
+    await tx.$executeRaw`INSERT INTO wine_vintages (id, product_id, year, abv, grapes, grapes_override, status)
+      VALUES (${t.id}, ${f.wine}, ${f.year ?? null}::int, ${f.abv ?? null}::numeric, ${f.grapes ?? []}::text[], ${f.grapesOverride ?? false}, 'confirmed')`
+    return
+  }
+  const sets = setList(f, YEAR_COLUMNS)
+  await tx.$executeRaw`UPDATE wine_vintages SET ${Prisma.join([...sets, CONFIRM], ', ')} WHERE id = ${t.id}`
+}
+
+// The batch's final EAN map (contract § 5.1): every wine whose set a row sent gets exactly its
+// last set. Unclaimed codes go, a code claimed by another wine MOVES (first_seen kept), new
+// codes are inserted. The planner has refused every conflict; the primary key on `ean` is the
+// belt.
+export async function importApplyEans(tx: Prisma.TransactionClient, finals: Map<string, string[]>): Promise<void> {
+  assertCatalogGate(tx, 'importApplyEans')
+  if (!finals.size) return
+  const wines = [...finals.keys()].sort()
+  const pairs = [...finals].flatMap(([wine, set]) => set.map(ean => [ean, wine] as const)).sort(([a], [b]) => (a < b ? -1 : 1))
+  const codes = pairs.map(p => p[0]), owners = pairs.map(p => p[1])
+  await tx.$executeRaw`DELETE FROM product_eans WHERE product_id = ANY(${wines}::text[]) AND ean <> ALL(${codes}::text[])`
+  if (!codes.length) return
+  await tx.$executeRaw`UPDATE product_eans e SET product_id = c.wine, last_seen = greatest(e.last_seen, now())
+      FROM unnest(${codes}::text[], ${owners}::text[]) AS c(ean, wine)
+     WHERE e.ean = c.ean AND e.product_id <> c.wine`
+  await tx.$executeRaw`INSERT INTO product_eans (ean, product_id)
+    SELECT c.ean, c.wine FROM unnest(${codes}::text[], ${owners}::text[]) AS c(ean, wine)
+     WHERE NOT EXISTS (SELECT 1 FROM product_eans e WHERE e.ean = c.ean) ORDER BY c.ean`
+}
+
+// ── Grouped writers (build plan § 6.4, "measured optimisation"; perf gate 2026-12-01) ──
+// A run of consecutive, independent rows of one kind (the executor decides which: distinct
+// entities, the same fields sent, no slot change, no set change on an update) written as ONE
+// statement over a jsonb array, in delivery order. Same values as the single-row writers above;
+// the journal attributes each entity to its row through the origin's `posBy`. A differential
+// test pins them against the single-row path (catalog-import-integration § 17).
+type ColKind = 'text' | 'numeric' | 'int' | 'bool' | 'textArray'
+type ColSpec = { col: string; kind: ColKind }
+const PRODUCER_SPECS: Record<string, ColSpec> = { name: { col: 'name', kind: 'text' }, country: { col: 'country', kind: 'text' }, region: { col: 'region', kind: 'text' }, website: { col: 'website', kind: 'text' } }
+const WINE_SPECS: Record<string, ColSpec> = {
+  name: { col: 'name', kind: 'text' }, category: { col: 'category', kind: 'text' }, style: { col: 'style', kind: 'text' }, colour: { col: 'colour', kind: 'text' },
+  sparkling: { col: 'sparkling', kind: 'bool' }, abv: { col: 'abv', kind: 'numeric' }, grapes: { col: 'grapes', kind: 'textArray' },
+  region: { col: 'region', kind: 'text' }, country: { col: 'country', kind: 'text' }, description: { col: 'description', kind: 'text' }, vinification: { col: 'vinification', kind: 'text' },
+}
+const YEAR_SPECS: Record<string, ColSpec> = {
+  wine: { col: 'product_id', kind: 'text' }, year: { col: 'year', kind: 'int' }, abv: { col: 'abv', kind: 'numeric' },
+  grapes: { col: 'grapes', kind: 'textArray' }, grapesOverride: { col: 'grapes_override', kind: 'bool' },
+}
+// The value of field `f` from the element `x.e` (column names and kinds are fixed above; the
+// values travel in the one parameter).
+function extract(f: string, kind: ColKind): string {
+  const v = `x.e -> '${f}'`, t = `x.e ->> '${f}'`
+  if (kind === 'text') return t
+  if (kind === 'numeric') return `(${t})::numeric`
+  if (kind === 'int') return `(${t})::int`
+  if (kind === 'bool') return `(${t})::boolean`
+  return `CASE WHEN jsonb_typeof(${v}) = 'array' THEN ARRAY(SELECT jsonb_array_elements_text(${v})) END`
+}
+function specsFor(fields: string[], specs: Record<string, ColSpec>): [string, ColSpec][] {
+  return fields.map(f => { const c = specs[f]; if (!c) throw new Error(`catalogue import: no column for ${f}`); return [f, c] })
+}
+async function groupedUpdate(tx: Prisma.TransactionClient, table: 'producers' | 'wine_products' | 'wine_vintages', specs: Record<string, ColSpec>,
+  items: { id: string; fields: Record<string, unknown> }[]): Promise<void> {
+  const fields = Object.keys(items[0].fields).filter(f => items[0].fields[f] !== undefined).sort()
+  const cols = specsFor(fields, specs)
+  const json = JSON.stringify(items.map(t => ({ id: t.id, ...Object.fromEntries(fields.map(f => [f, t.fields[f] ?? null])) })))
+  const sets = [...cols.map(([f, c]) => `${c.col} = ${extract(f, c.kind)}`), `status = CASE WHEN t.status = 'provisional' THEN 'confirmed' ELSE t.status END`]
+  await tx.$executeRawUnsafe(`UPDATE ${table} t SET ${sets.join(', ')} FROM jsonb_array_elements($1::jsonb) AS x(e) WHERE t.id = x.e ->> 'id'`, json)
+}
+
+export async function importWriteProducers(tx: Prisma.TransactionClient, ts: { id: string; create: boolean; fields: Record<string, unknown> }[]): Promise<void> {
+  assertCatalogGate(tx, 'importWriteProducers')
+  if (!ts[0].create) return groupedUpdate(tx, 'producers', PRODUCER_SPECS, ts)
+  const json = JSON.stringify(ts.map(t => ({ id: t.id, name: t.fields.name, country: t.fields.country ?? null, region: t.fields.region ?? null, website: t.fields.website ?? null })))
+  await tx.$executeRawUnsafe(`INSERT INTO producers (id, name, country, region, website, status)
+    SELECT x.e ->> 'id', x.e ->> 'name', x.e ->> 'country', x.e ->> 'region', x.e ->> 'website', 'confirmed'
+      FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x(e, ord) ORDER BY x.ord`, json)
+}
+
+export async function importWriteWines(tx: Prisma.TransactionClient, ts: {
+  id: string; create: boolean; fields: Record<string, unknown>; producers: { before: ImportLink[]; after: ImportLink[] } | null
+}[]): Promise<void> {
+  assertCatalogGate(tx, 'importWriteWines')
+  if (!ts[0].create) {
+    if (ts.some(t => t.producers)) throw new Error('catalogue import: a grouped wine update changes no set')
+    return groupedUpdate(tx, 'wine_products', WINE_SPECS, ts)
+  }
+  const f = (t: (typeof ts)[number]) => t.fields as { name?: string; category?: string; style?: string | null; colour?: string | null; sparkling?: boolean
+    abv?: string | null; grapes?: string[]; region?: string | null; country?: string | null; description?: string | null; vinification?: string | null }
+  const json = JSON.stringify(ts.map(t => ({ id: t.id, name: f(t).name, category: f(t).category ?? 'wine', style: f(t).style ?? null, colour: f(t).colour ?? null,
+    sparkling: f(t).sparkling ?? false, abv: f(t).abv ?? null, grapes: f(t).grapes ?? [], region: f(t).region ?? null, country: f(t).country ?? null,
+    description: f(t).description ?? null, vinification: f(t).vinification ?? null })))
+  await tx.$executeRawUnsafe(`INSERT INTO wine_products (id, name, category, style, colour, sparkling, abv, grapes, region, country,
+      description, vinification, scope, status)
+    SELECT x.e ->> 'id', x.e ->> 'name', x.e ->> 'category', x.e ->> 'style', x.e ->> 'colour', ${extract('sparkling', 'bool')},
+      ${extract('abv', 'numeric')}, ${extract('grapes', 'textArray')}, x.e ->> 'region', x.e ->> 'country', x.e ->> 'description',
+      x.e ->> 'vinification', '${SHARED_SCOPE}', 'confirmed'
+      FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x(e, ord) ORDER BY x.ord`, json)
+  const links = ts.flatMap(t => {
+    if (!t.producers || t.producers.before.length) throw new Error('catalogue import: a grouped wine create inserts its whole set')
+    return t.producers.after.map(l => ({ w: t.id, p: l.id, r: l.role }))
+  })
+  if (links.length) {
+    await tx.$executeRawUnsafe(`INSERT INTO product_producers (product_id, producer_id, role)
+      SELECT x.e ->> 'w', x.e ->> 'p', x.e ->> 'r' FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x(e, ord) ORDER BY x.ord`, JSON.stringify(links))
+  }
+}
+
+export async function importWriteYears(tx: Prisma.TransactionClient, ts: { id: string; create: boolean; fields: Record<string, unknown> }[]): Promise<void> {
+  assertCatalogGate(tx, 'importWriteYears')
+  // An update may move years (the executor's run never takes a slot another row of it frees
+  // or takes); the two year keys' ON UPDATE CASCADE moves their bottles and saves row by row.
+  if (!ts[0].create) return groupedUpdate(tx, 'wine_vintages', YEAR_SPECS, ts)
+  const json = JSON.stringify(ts.map(t => ({ id: t.id, wine: t.fields.wine, year: t.fields.year ?? null, abv: t.fields.abv ?? null,
+    grapes: t.fields.grapes ?? [], grapesOverride: t.fields.grapesOverride ?? false })))
+  await tx.$executeRawUnsafe(`INSERT INTO wine_vintages (id, product_id, year, abv, grapes, grapes_override, status)
+    SELECT x.e ->> 'id', x.e ->> 'wine', ${extract('year', 'int')}, ${extract('abv', 'numeric')}, ${extract('grapes', 'textArray')},
+      ${extract('grapesOverride', 'bool')}, 'confirmed'
+      FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x(e, ord) ORDER BY x.ord`, json)
+}
+
+export async function importLifecycles(tx: Prisma.TransactionClient, ts: {
+  type: 'producer' | 'wine' | 'year'; id: string; op: 'merge' | 'unmerge' | 'retire' | 'unretire'; status: string
+  linksTo: string | null; auditPrior: string; target: string | null; pos: number
+}[], origin: { session: string; batch: number }): Promise<void> {
+  assertCatalogGate(tx, 'importLifecycles')
+  const type = ts[0].type
+  if (ts.some(t => t.type !== type)) throw new Error('catalogue import: a grouped lifecycle change is one table')
+  const json = JSON.stringify(ts.map(t => ({ id: t.id, status: t.status, linksTo: t.linksTo, target: t.target, op: t.op, prior: t.auditPrior, pos: t.pos })))
+  await tx.$executeRawUnsafe(`UPDATE ${LIFECYCLE_TABLE[type]} t SET status = x.e ->> 'status', links_to = x.e ->> 'linksTo'
+    FROM jsonb_array_elements($1::jsonb) AS x(e) WHERE t.id = x.e ->> 'id'`, json)
+  await tx.$executeRawUnsafe(`INSERT INTO catalog_audit (entity_type, entity_id, target_id, action, prior_status, actor_kind, import_session, import_batch, import_pos)
+    SELECT $2, x.e ->> 'id', x.e ->> 'target', x.e ->> 'op', x.e ->> 'prior', 'import', $3, $4::int, (x.e ->> 'pos')::int
+      FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x(e, ord) ORDER BY x.ord`, json, AUDIT_ENTITY[type], origin.session, origin.batch)
+}
+
+// A lifecycle change (contract § 5.2–5.4): status + links_to, and its audit row in the same
+// transaction (actor 'import', the delivery row that made it). A merge's and an unmerge's row
+// names the survivor; the prior status is the planner's (a re-point carries the original one
+// forward, so an unmerge restores the status the entry had when its current merge began).
+const LIFECYCLE_TABLE = { producer: 'producers', wine: 'wine_products', year: 'wine_vintages' } as const
+const AUDIT_ENTITY = { producer: 'producer', wine: 'product', year: 'vintage' } as const
+export async function importLifecycle(tx: Prisma.TransactionClient, t: {
+  type: 'producer' | 'wine' | 'year'; id: string; op: 'merge' | 'unmerge' | 'retire' | 'unretire'; status: string
+  linksTo: string | null; auditPrior: string; target: string | null; pos: number
+}, origin: { session: string; batch: number }): Promise<void> {
+  assertCatalogGate(tx, 'importLifecycle')
+  await tx.$executeRawUnsafe(`UPDATE ${LIFECYCLE_TABLE[t.type]} SET status = $1, links_to = $2 WHERE id = $3`, t.status, t.linksTo, t.id)
+  await tx.$executeRaw`INSERT INTO catalog_audit (entity_type, entity_id, target_id, action, prior_status, actor_kind, import_session, import_batch, import_pos)
+    VALUES (${AUDIT_ENTITY[t.type]}, ${t.id}, ${t.target}, ${t.op}, ${t.auditPrior}, 'import', ${origin.session}, ${origin.batch}, ${t.pos})`
+}
+
+// A report handled, value not taken (contract § 5.5): closed with the data side's reason. A
+// report already closed is left as it is (the planner made that row a no-op; the WHERE is the
+// belt, and a closed report never changes again: the report guard).
+export async function importCloseReport(tx: Prisma.TransactionClient, id: number, reason: string): Promise<void> {
+  assertCatalogGate(tx, 'importCloseReport')
+  await tx.$executeRaw`UPDATE catalog_review_items SET resolution = 'not-taken', note = ${reason}, resolved_at = now()
+     WHERE id = ${id} AND reason = 'user-abv' AND resolved_at IS NULL`
+}
+
+// The wines whose doc carries a renamed producer's words (build plan § 6.7): those whose
+// stored lead is the producer or one of its aliases (the reverse links_to closure, 10 hops).
+export async function productsLedBy(tx: Prisma.TransactionClient, producerIds: string[]): Promise<string[]> {
+  if (!producerIds.length) return []
+  const rows = await tx.$queryRaw<{ product_id: string }[]>`
+    WITH RECURSIVE back(id, depth) AS (
+      SELECT id, 0 FROM producers WHERE id = ANY(${producerIds}::text[])
+      UNION
+      SELECT p.id, b.depth + 1 FROM back b JOIN producers p ON p.links_to = b.id WHERE b.depth < 10
+    ) SELECT DISTINCT pp.product_id FROM back JOIN product_producers pp ON pp.producer_id = back.id AND pp.role = 'lead'
+       ORDER BY pp.product_id`
+  return rows.map(r => r.product_id)
 }

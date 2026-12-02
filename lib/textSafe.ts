@@ -5,6 +5,12 @@ import { COUNTRY_CODES, scrub } from '@verre/core'
 // rationale is on its definition (packages/core/src/textScrub.ts).
 export { scrub }
 
+// At most `n` characters as Postgres counts them (code points, VARCHAR(n)): a UTF-16 `slice`
+// can cut a surrogate pair in two (contract v1 § 5.2: a copied name is the survivor's).
+export function clip(v: string, n: number): string {
+  return v.length <= n ? v : Array.from(v).slice(0, n).join('')
+}
+
 // scrub with a ''-fallback — internal convenience for the sanitizers below
 // (they compose string ops that want '' rather than null).
 function clean(v: unknown): string {

@@ -23,6 +23,7 @@
 import { prisma } from '../lib/prisma.ts'
 import { redis, k } from '../lib/redis.ts'
 import type { SessionMeta, WineMeta } from '../lib/session.ts'
+import { takeCatalogGate } from '../lib/catalogLock.ts'
 
 const apply = process.argv.includes('--apply')
 const live = await prisma.$queryRaw<{ code: string }[]>`
@@ -33,6 +34,8 @@ const coldUnpositioned: string[] = []
 const mismatched: string[] = []
 for (const { code } of live) {
   const r = await prisma.$transaction(async (tx) => {
+    // The catalogue gate SHARED first, like every moment writer: a delivery locks moments under it.
+    await takeCatalogGate(tx)
     const row = (await tx.$queryRaw<{ id: number; created_at: Date | null }[]>`
       SELECT id, created_at FROM sessions WHERE code = ${code} AND deleted_at IS NULL FOR UPDATE`)[0]
     if (!row) return { o: 'gone' as const }

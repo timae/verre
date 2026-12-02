@@ -53,7 +53,25 @@ const EXPECTED = {
   // so it reads the chain raw on purpose; nothing shown or counted.
   // A reported alcohol (0.2.0 build 2, `reportVintageAbv`): the vintage's own
   // delivered abv decides whether the report is written; nothing shown.
-  'lib/catalogWrite.ts': 20,
+  // The catalogue import's writers (contract v1 § 5): a producer set's removed
+  // pairs and the EAN map's unclaimed codes deleted (DELETE FROM), a new code's
+  // absence checked, and `productsLedBy` (the wines whose doc carries a renamed
+  // producer: its reverse alias closure, raw on purpose like the docs); nothing
+  // shown or counted.
+  'lib/catalogWrite.ts': 26,
+  // The catalogue import's input closure (build plan § 6.1): the STORED rows a
+  // batch names or references (merge pointers included: the import works on
+  // stored entries, never resolved ones), locked FOR UPDATE under the exclusive
+  // gate; for the planner's checks, nothing shown or counted. Loaded in rounds
+  // (forward chains, aliases pointing back, a lifecycle producer's linked wines,
+  // year redirects), then links, EANs (with their holder's scope: a private holder is never
+  // named), reports and audit priors.
+  'lib/catalogImport/state.ts': 11,
+  // Bottles follow (build plan § 7.2): the aliases pointing at the wines and
+  // years the batch touched, in the state BEFORE its writes, to find the bottles
+  // and saves that read through to them; ids only, nothing shown or counted
+  // (two statements, each naming its table in the seed and in the walk).
+  'lib/catalogImport/follow.ts': 4,
   // The search rebuild's drift report (step 7b): whether a doc's source row
   // still exists; existence only, nothing shown or counted.
   'scripts/lib/catalogSearchRebuild.mjs': 3,
@@ -64,15 +82,21 @@ const EXPECTED = {
   // sanitizeForRecord: whether a cached bottle's link still names a row (a
   // purged one is unlinked before the strict copy); existence only.
   'lib/occurrences.ts': 2,
-  // Operator tools: the columns file's guarded update (file 2) checks its
-  // target catalogue by digest and id; never a display read.
-  'scripts/catalog-columns-update.mjs': 2,
   // The legacy bottles' conversion: whether each ruled target exists with a
   // linkable status (and a vintage is its product's), product origins present
   // (file 2 applied), and an existing year before it adds one (the add flow's
   // lock); stored ids and statuses only, never a display read. The links' own
   // snapshot comes from loadEntries.
   'scripts/convert-legacy-bottles.mts': 5,
+  // The catalogue pull (catalogue import, contract v1 § 7): the machine API exports
+  // the STORED rows of shared entries as they are, merge pointers included (a merged
+  // entry goes out as `merged` + `linksTo`: that IS the contract's data, so resolving
+  // would be wrong here), to the catalogue-maintenance side only; nothing shown or
+  // counted for a person. The six sites: producers; a wine with its two sets (three);
+  // a year joined to its wine for the scope (two).
+  'lib/catalogApi/pull.ts': 6,
+  // Contract appendix B (wd1), the digest of the same stored rows, embedded verbatim.
+  'lib/catalogApi/sql.ts': 6,
 }
 
 const inScope = (f) =>

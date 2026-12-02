@@ -1,0 +1,12 @@
+-- Catalogue import (contract v1 § 4.2; build plan § 6.5): retention of the stored ACKs.
+--
+-- A sealed batch's ACK is kept at least 180 days (a real batch) or 30 days (a dry run):
+-- `catalog_import_batches.ack_expires_at`, set when the batch is sealed. Past it, the routes
+-- already answer `410 ack_expired`; this job then clears the BODY (`ack` NULL). The slot row
+-- itself stays forever (a trigger refuses DELETE and TRUNCATE): the batch number stays final
+-- (a different body still gets `batch_conflict`), and finalize keeps counting it.
+--
+-- HOW IT RUNS: a daily scheduledJob in .deploio.yaml via `prisma db execute --file`. A failed
+-- run changes nothing the routes answer (they read `ack_expires_at`, not this job's work).
+-- Idempotent: safe to run any number of times.
+UPDATE catalog_import_batches SET ack = NULL WHERE ack IS NOT NULL AND ack_expires_at <= now();

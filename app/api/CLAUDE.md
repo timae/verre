@@ -114,6 +114,16 @@ Full mechanics: see `docs/dev/social-feed.md` §Engagement trigger.
 
 🔒 Every transaction that touches the catalogue, a bottle's link or copied details, or a save takes the catalogue gate SHARED as its first lock (`lib/catalogLock.ts`, `lib/CLAUDE.md` § The catalogue gate): inside the session mutation contract that is automatic (busy → `contractFailure`'s 503); a STANDALONE route takes it itself (`takeCatalogGate(tx)` first in its transaction: the check-in POST / PATCH / DELETE, the post's crave, removal from Saved, `/api/catalog/entries`, account deletion) and answers `CatalogGateBusy` with `catalogGateBusy()` (503 + Retry-After), never a 500 and never a rethrow; account deletion answers through its existing `AccountDeleteRetryableError` (503). Inside the contract the gate's refusal is `ContractCatalogBusy`: `contractFailure` answers it 503 whatever the route's own busy status (409 / 429), the create does not try another code, and a best-effort promotion answers it instead of carrying on. A new route of that kind does the same; the chokepoint assertions fail its suite otherwise.
 
+## Machine routes: the catalogue import + pull API (`/api/catalog/v1/*`)
+
+Contract v1 with the catalog-maintenance tooling; how it was built: `docs/dev/catalog-import.md`. These routes are NOT app routes, and most rules above don't apply the same way:
+
+- 🔒 **Outside the proxy** (`proxy.ts` matcher `'/api/((?!catalog/v1(?:/|$)).*)'`): no native version gate, no 10 MB buffer. A new machine path stays under `catalog/v1`, or it meets the version gate.
+- 🔒 **Signature first, nothing disclosed before it**: every route calls `authenticate` (`lib/catalogApi/auth.ts`) on the RAW request line captured by the preload (`lib-node/raw-target.cjs`; without it: `401`), never on `req.url` or Next's params. Path and query parameters are parsed from the authenticated target (`parseQuery`, `importRoute`): Next's decoding would let one signature cover another spelling. The body is read only after the headers verify, through the capped reader. No cookie, no `resolveIdentity`, no user: the actor is the key (`pull`, `import`, `import-dry`). The write routes also keep `isSameOrigin` (a cross-site browser request fails as `auth_invalid`).
+- **One error body**: `apiError(code)` (`lib/catalogApi/errors.ts`) → `{ "error": { "code", "message" } }` with the contract's status per code; `Cache-Control: private, no-store` on every answer. Never an app-style `{ error: string }`.
+- **The gate's answer here is `429 busy`** + Retry-After (contract § 4.2: "resend the same body"), not the app routes' 503: admission held, the gate or a lock not got within 3 s, a deadlock, no pool connection. Nothing is applied or sealed. An unexpected error is `500 internal`, also unsealed.
+- **Pull reads** run in ONE `REPEATABLE READ READ ONLY` transaction each (`withReadOnly`), allow-listed per type (`lib/catalogApi/wire.ts`): a new catalogue column stays off the pull until both sides add it. Shared entries only, no user, no bottle, no save, no count.
+
 ## API surface
 
 The full endpoint list lives in README.md. When adding a new endpoint, also update the README API table if it's user-visible. Feature deep-dive docs live in `docs/dev/`.

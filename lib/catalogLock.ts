@@ -103,6 +103,35 @@ export async function takeCatalogGate(tx: Prisma.TransactionClient, mode: GateMo
   state.gated.set(tx, true)
 }
 
+// ── The import's side (catalogue import, build plan § 6.4) ─────────────────
+// Admission: one batch (or open, finalize, abandon) at a time, a TRY, never a wait
+// (held → 429 busy at once). The gate EXCLUSIVE: bounded by the batch's own
+// `lock_timeout` (3 s, set at its first statement); a timeout is CatalogGateBusy.
+// The transaction is then marked like a shared holder, so the chokepoints'
+// assertions accept the import's own writes.
+export async function tryImportAdmission(tx: Prisma.TransactionClient): Promise<boolean> {
+  const got = await tx.$queryRaw<{ ok: boolean }[]>`
+    SELECT pg_try_advisory_xact_lock(${CATALOG_LOCK_CLASS}::int, ${CATALOG_ADMISSION_KEY}::int) AS ok`
+  return got[0]?.ok === true
+}
+
+export async function takeCatalogGateExclusive(tx: Prisma.TransactionClient): Promise<void> {
+  try {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${CATALOG_LOCK_CLASS}::int, ${CATALOG_GATE_KEY}::int)`
+  } catch (err) {
+    if (isLockTimeout(err) || isStatementTimeout(err)) throw new CatalogGateBusy('app writes hold the catalogue (wait ended)')
+    throw err
+  }
+  state.gated.set(tx, true)
+}
+
+// A refused batch gives the gate back early (a rollback to the savepoint taken before it
+// releases a transaction-level advisory lock): from then on the transaction is not gated, and
+// a chokepoint it reached would fail its assertion.
+export function catalogGateReleased(tx: Prisma.TransactionClient): void {
+  state.gated.delete(tx)
+}
+
 // 🔒 Every chokepoint that links, copies, mints, reports, saves or reconciles
 // asserts the gate is held by ITS transaction: a writer added without it fails
 // loudly in the suites instead of racing a delivery silently.
@@ -144,7 +173,7 @@ export function isLockTimeout(err: unknown): boolean {
 }
 
 // SQLSTATE 57014 (query_canceled: statement_timeout), read the same way.
-function isStatementTimeout(err: unknown): boolean {
+export function isStatementTimeout(err: unknown): boolean {
   const e = err as { code?: string; meta?: { code?: string; driverAdapterError?: { cause?: { originalCode?: string } } }; cause?: { code?: string } } | null
   if (!e || typeof e !== 'object') return false
   return e.code === '57014' || e.cause?.code === '57014'

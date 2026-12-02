@@ -193,6 +193,9 @@ Curator-gated, per the phase-1 permission map. Merge is pointer + lifecycle only
 
 ## Phase 4 — Integration-schema migration
 
+> **Superseded (2026-11-30): the phase-4 import was designed anew as contract v1 with the catalog-maintenance side and built in 2026-12** (`docs/dev/catalog-import.md`). What follows in this section is design history; where it disagrees (sessions, ACKs, merge handling, the journal, EAN conflicts), the contract and the deep dive win.
+
+
 ### ✅ OPEN DEFECT, RESOLVED 2026-08-11: the fold functions had no `search_path` pin
 
 **Reported by the catalog-maintenance side while staging the `search_path` handover note, and reproduced here.** ✅ **Fixed** by `20260811213521_catalog_fold_search_path_pin` (merged as `72647f0`), a coordinated change applied on both sides and measured on prod (`fold1:48ee6fc9…`, see below). The investigation below is kept as written.
@@ -430,6 +433,9 @@ Two ordering traps, both verified:
 🔒 **The finalize rescan must be durably scheduled.** This repo has **no general-purpose queue** (no bullmq/pg-boss/graphile; the only async primitives are Deplo.io `scheduledJobs` and `prisma/maintenance/*.sql`). So finalize writes an outbox/status row that a scheduled worker drains — never a fire-and-forget promise, which dies with the request.
 
 ### EAN conflict → deferred
+
+> **Replaced (contract v1):** there is no `deferred` outcome. An EAN conflict refuses its row as `ean_conflict` (class stale) naming both wines and the row positions; the batch is all or nothing and the sender resends with both owners' final sets. The text below is history.
+
 
 **The ACK marks a product as `deferred` when one of its EANs conflicts** — by product identity, not merely a conflict count. The caller's journal is per-entity with no way to express "product applied except one EAN", so it withholds that product's journal entry and re-sends next cycle; a count alone wouldn't tell it *which* products to withhold, and it would advance a hash for something that didn't fully apply and never retry.
 

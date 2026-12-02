@@ -1,5 +1,8 @@
 # Catalog manual-deletion ledger
 
+> **Status (2026-12, catalogue import release):** the consumption below is DONE by construction. The change journal's delete trigger records every catalogue delete in `catalog_purged` (with its feed number) and emits a `delete` on the feed, whoever runs it, so a hand deletion is no longer silent; the import refuses to recreate a purged id (`purged`). This ledger holds no entry (2026-12-01); the release's prechecks look for any other pre-feed purge on prod (`catalog_audit` purge rows, the app logs since 2026-11-18), and one found is seeded at `n = 0` before the keys go out. Keep using it for a hand deletion anyway: it records the WHY, which the journal does not.
+
+
 **This file is the ONLY durable carrier for a catalog row deleted outside the
 application write path.** It is append-only. Entries are never removed, only
 advanced through their states.
@@ -12,8 +15,9 @@ arrives in phase 4, two phases later. Between those two points a seed defect has
 no designed correction channel, and that window is an explicitly accepted gap
 (see `docs/dev/proposals/wine-catalog.md` § Seed + the truncate fence).
 
-A manual fix bypasses the application write path, so **no change-journal event
-fires** — the journal appends in the same transaction as the domain change, and
+(Written before the change journal existed; since the catalogue import release its
+triggers journal a hand DELETE too, see the status note above.) A manual fix bypasses
+the application write path, so **no change-journal event fires** — the journal appends in the same transaction as the domain change, and
 hand-written SQL is outside that transaction by construction. For an `UPDATE` or
 a re-point that is harmless: the first pull is a consistent baseline and carries
 the corrected value regardless. **For a `DELETE` it is not.** A missing row and a
@@ -51,13 +55,19 @@ An entry that is `planned` but whose row still exists should be closed out as
 
 ## Consumption — phase 4 seeds the purge ledger before accepting anything
 
+> Pre-feed history: this section and the ordering above were written before the change journal
+> existed. With the journal (catalogue import release), a purge made since then is journalled by
+> itself; a CONFIRMED pre-feed purge is seeded into `catalog_purged` at `n = 0` by an idempotent
+> script after the deploy and before the keys go out, and shows on `/purged` at `n = 0` (no feed
+> entry). The steps below are kept as the record of the rule that seeding follows.
+
 🔒 **Before the phase-4 import path accepts any session, and before it
 establishes its initial baseline/fence**, it must:
 
 1. Idempotently seed every `applied`, unreconciled entry below into the
    persistent purge ledger (phase 4's own structure, which emits deletion events
    and rejects resurrection).
-2. Let that ledger emit the deletion.
+2. Let that ledger emit the deletion. (As built: the seed is a `catalog_purged` row at `n = 0`, listed on `/purged` at 0; it makes no feed entry, and `/purged?after=0` leaves it out.)
 3. Reject any subsequent import carrying a seeded id.
 4. Mark the entry `reconciled` here **only after** the durable seed succeeds.
 

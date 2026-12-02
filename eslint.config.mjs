@@ -82,7 +82,11 @@ export default defineConfig([
   // (WineModal, usePullToSwap). Warnings until the React Compiler / web redesign
   // decision (docs/dev/proposals/dependency-upgrades.md §8). Only the rules that
   // fire are relaxed; every other compiler rule stays an error for new code.
+  // Scoped to the files eslint-config-next registers the plugin for: a `.cjs`
+  // (lib-node/raw-target.cjs) is outside it, and a rule without its plugin
+  // stops the whole run.
   {
+    files: ["**/*.{js,jsx,mjs,ts,tsx,mts,cts}"],
     rules: {
       "react-hooks/refs": "warn",
       "react-hooks/set-state-in-effect": "warn",

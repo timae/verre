@@ -27,6 +27,10 @@ ENV HOSTNAME=0.0.0.0
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public
+# 🔒 The catalogue API's raw-target preload (docs/dev/catalog-import.md): the traced
+# standalone tree never includes it, so it is copied by name, and the server starts
+# with it (CMD below). Without it every catalogue route answers 401.
+COPY --from=builder /app/lib-node/raw-target.cjs ./lib-node/raw-target.cjs
 
 # Migration tooling at /migrate. Prisma CLI's transitive dependency graph
 # (effect → fast-check → …) is non-trivial; copying just node_modules/prisma
@@ -44,4 +48,4 @@ COPY --from=builder /app/node_modules /migrate/node_modules
 COPY --from=builder /app/scripts /migrate/scripts
 
 EXPOSE 8080
-CMD ["node", "server.js"]
+CMD ["node", "--require", "./lib-node/raw-target.cjs", "server.js"]

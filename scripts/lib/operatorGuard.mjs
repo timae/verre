@@ -1,5 +1,5 @@
-// Guards shared by the catalogue model change's prod operator scripts
-// (scripts/backfill-model-change.mjs, scripts/catalog-columns-update.mjs).
+// Guards shared by the catalogue's prod operator scripts
+// (scripts/backfill-model-change.mjs, the search rebuild, the legacy conversion).
 //
 // - DATABASE_URL must come from the operator's environment: scripts/lib/
 //   prismaClient.mjs would otherwise fall back to the checkout's .env, quietly.

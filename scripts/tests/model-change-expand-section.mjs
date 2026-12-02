@@ -4,11 +4,11 @@
 // the CHECKs, the two partial uniques (deliberately NOT in the Prisma datamodel,
 // so pinned here from pg_indexes), the bookmark keys into the catalogue, the
 // 249-code country CHECK against @verre/core, the FK pin with its negative
-// control, the backfill on the re-survey's odd rows, and the columns-file update.
+// control, and the backfill on the re-survey's odd rows. (The columns-file update
+// left with its script, catalogue import 20261201090500.)
 //
 // Written before the migration and run against the previous chain first: every
 // check below failed there (the build records it).
-import { createHash } from 'node:crypto'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
@@ -245,7 +245,7 @@ export async function modelChangeExpandSection({ prisma, ok, rejects, accepts, r
     'catalog_review_items_reason_check')
   await rejects('a resolver without a resolution time', `INSERT INTO catalog_review_items (entity_type,entity_id,reason,resolved_by) VALUES ('product','test_x','user-mint',900952)`,
     'catalog_review_items_resolved_check')
-  await accepts('a resolved item', `INSERT INTO catalog_review_items (entity_type,entity_id,reason,resolved_at,resolved_by) VALUES ('vintage','test_vMC1','user-mint',now(),900952)`)
+  await accepts('a resolved item', `INSERT INTO catalog_review_items (entity_type,entity_id,reason,resolved_at,resolved_by,resolution) VALUES ('vintage','test_vMC1','user-mint',now(),900952,'staff')`)
   await accepts('the resolver\'s account is deleted', `DELETE FROM users WHERE id=900952`)
   const kept = await one(`SELECT resolved_at IS NOT NULL AS resolved, resolved_by FROM catalog_review_items WHERE entity_id='test_vMC1'`)
   ok(kept?.resolved === true && kept.resolved_by === null, '…the item stays, resolved, its resolver SET NULL')
@@ -269,6 +269,18 @@ export async function modelChangeExpandSection({ prisma, ok, rejects, accepts, r
       `🔒 negative control: a NEW table with an ${action} key into the catalogue fails the pin, named${red.status === 1 ? '' : ` (exit ${red.status}: ${red.stdout.trim()})`}`)
   }
   ok(pin().status === 0, '…and the pin is green again once it is gone')
+  // The two year keys (20261201090400): ON UPDATE CASCADE is REQUIRED on them and
+  // allowed nowhere else (the probe above), so losing it is red too.
+  const yearKey = (t, upd) => `ALTER TABLE ${t} DROP CONSTRAINT ${t}_vintage_id_product_id_fkey, ADD CONSTRAINT ${t}_vintage_id_product_id_fkey
+    FOREIGN KEY (vintage_id, product_id) REFERENCES wine_vintages(id, product_id) ON DELETE NO ACTION ON UPDATE ${upd}`
+  for (const t of ['wines', 'bookmarks']) {
+    await prisma.$executeRawUnsafe(yearKey(t, 'NO ACTION'))
+    const red = pin()
+    await prisma.$executeRawUnsafe(yearKey(t, 'CASCADE'))
+    ok(red.status === 1 && red.stderr.includes(`${t}.${t}_vintage_id_product_id_fkey`) && red.stderr.includes('must be ON DELETE NO ACTION, ON UPDATE CASCADE'),
+      `🔒 negative control: the year key on ${t} without ON UPDATE CASCADE fails the pin, named${red.status === 1 ? '' : ` (exit ${red.status}: ${red.stdout.trim()})`}`)
+  }
+  ok(pin().status === 0, '…and green again with both year keys restored')
 
   console.log('\n22g. The backfill (the migration\'s @recipe block), on the re-survey\'s odd rows')
   let lib = null
@@ -462,131 +474,6 @@ export async function modelChangeExpandSection({ prisma, ok, rejects, accepts, r
     const again = lastJson(node('scripts/backfill-model-change.mjs', ['--apply', '--expect-db', db]).stdout)
     ok(again && Object.values(again.steps).every(n => n === 0), `…a second --apply changes nothing (${JSON.stringify(again?.steps)})`)
   }
-
-  console.log('\n22h. The columns file (file 2): the guarded one-off update')
-  const dir = mkdtempSync(join(tmpdir(), 'verre-cols-'))
-  try {
-    const url = new URL(process.env.DATABASE_URL), db = `${url.hostname}/${decodeURIComponent(url.pathname.slice(1))}`
-    const digestOf = async (rowSql, from) => (await raw(`SELECT count(*)::int AS rows, encode(sha256(convert_to(count(*)::text || E'\\n' || coalesce(string_agg(
-        json_build_array(${rowSql})::text, E'\\n' ORDER BY t.id COLLATE "C"), ''), 'UTF8')), 'hex') AS digest FROM ${from} t`))[0]
-    const builtOn = async () => digestOf('t.id, t.name, t.category, t.style, t.colour, t.sparkling, t.abv, t.grapes, t.region, t.scope, t.status, t.links_to, t.curator_locked, t.added_by, t.curated_by', 'public.wine_products')
-    // A manifest for file bytes and the rows the other side hashed (rowsSql).
-    const manifestFor = async (name, bytes, rowsSql, mut = m => m) => {
-      const d = await digestOf('t.id, t.country, t.description, t.vinification', `(${rowsSql})`)
-      const m = mut({ contentDigest: { version: 'cd1', tables: { wine_products: { rows: d.rows, digest: d.digest } } },
-        tables: [{ table: 'wine_products', columns: ['id', 'country', 'description', 'vinification'], rows: d.rows, bytes: bytes.length,
-          sha256: createHash('sha256').update(bytes).digest('hex') }],
-        builtOn: { version: 'cd1', wine_products: await builtOn() } })
-      const path = join(dir, `${name}.json`)
-      writeFileSync(path, JSON.stringify(m))
-      return path
-    }
-    // Written by Postgres itself (COPY … TO STDOUT through psql), so the escaping is COPY's.
-    const copyFile = (name, rowsSql) => {
-      const r = spawnSync('psql', [process.env.DATABASE_URL, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-c',
-        `COPY (SELECT * FROM (${rowsSql}) x ORDER BY x.id COLLATE "C") TO STDOUT`])
-      if (r.status !== 0) throw new Error(`psql COPY failed: ${r.stderr}`)
-      const file = join(dir, `${name}.copy`)
-      writeFileSync(file, r.stdout)
-      return { file, bytes: r.stdout }
-    }
-    // Written by hand, for what COPY TO never emits.
-    const handFile = (name, text) => { const file = join(dir, `${name}.copy`), bytes = Buffer.from(text, 'utf8'); writeFileSync(file, bytes); return { file, bytes } }
-    const update = (m, f, extra = []) => node('scripts/catalog-columns-update.mjs', ['--manifest', m, '--file', f, ...extra])
-    const cols = async () => JSON.stringify(await raw(`SELECT id, country, description, vinification, xmax::text AS xmax FROM wine_products WHERE id LIKE 'test_wpMC%' ORDER BY id`))
-    await prisma.$executeRawUnsafe(`UPDATE wine_products SET country=NULL, description=NULL, vinification=NULL, curator_locked='{}' WHERE id LIKE 'test_wpMC%'`)
-    const rowsSql = `SELECT * FROM (VALUES
-        ('test_wpMC1', NULL::text, NULL::text, NULL::text),
-        ('test_wpMC2', 'IT', E'Tab\\there, a newline\\nand a backslash \\\\ é ü 🍷', NULL),
-        ('test_wpMC3', 'CH', NULL, 'Whole-bunch fermented.')
-      ) v(id, country, description, vinification) WHERE country IS NOT NULL OR description IS NOT NULL OR vinification IS NOT NULL`
-    const good = copyFile('good', rowsSql)
-    const goodManifest = await manifestFor('good', good.bytes, rowsSql)
-    const before = await cols()
-    // 🔒 The dry run READS only: no UPDATE attempted (an aborted UPDATE would set
-    // xmax on the rows), no lock.
-    const dry = update(goodManifest, good.file)
-    const dryOut = lastJson(dry.stdout)
-    ok(dry.status === 0 && dryOut?.rows === 2 && dryOut.writes.country === 2 && dryOut.writes.description === 1 && (await cols()) === before,
-      `the dry run passes every check and writes nothing, not even an aborted UPDATE (xmax unchanged)${dry.status === 0 ? '' : ` (exit ${dry.status}: ${dry.stdout.trim()} ${dry.stderr.trim()})`}`)
-    ok(update(goodManifest, good.file, ['--apply']).status === 2, '--apply without --expect-db is a usage error')
-    const other = update(goodManifest, good.file, ['--apply', '--expect-db', `${url.hostname}/not_this_one`])
-    ok(other.status === 1 && other.stderr.includes('is not the target') && (await cols()) === before, '🔒 --apply against a host / database other than --expect-db is refused before connecting, nothing written')
-    const refusals = [
-      ['a tampered sha256', m => { m.tables[0].sha256 = '0'.repeat(64); return m }, 'sha256 is not'],
-      ['a bytes count that is not the file\'s', m => { m.tables[0].bytes += 1; return m }, 'bytes, the manifest says'],
-      ['a wrong row count', m => { m.tables[0].rows = 3; m.contentDigest.tables.wine_products.rows = 3; return m }, 'the file has 2 rows, the manifest says 3'],
-      ['a digest that is not the decoded rows\'', m => { m.contentDigest.tables.wine_products.digest = 'a'.repeat(64); return m }, 'content digest'],
-      ['a file built on another catalogue (builtOn differs)', m => { m.builtOn.wine_products.digest = 'b'.repeat(64); return m }, 'not the one the file was built on'],
-      ['a manifest that does not say which catalogue it was built on', m => { delete m.builtOn; return m }, 'built on'],
-    ]
-    for (const [label, mut, word] of refusals) {
-      const r = update(await manifestFor(`r${refusals.findIndex(x => x[0] === label)}`, good.bytes, rowsSql, mut), good.file)
-      ok(r.status === 1 && lastJson(r.stdout)?.refused?.reason.includes(word) && (await cols()) === before,
-        `refused: ${label}, nothing written${r.status === 1 && lastJson(r.stdout)?.refused?.reason.includes(word) ? '' : ` (exit ${r.status}: ${r.stdout.trim()})`}`)
-    }
-    const nul = 'NULL::text'
-    const one1 = (id, c, d, v) => `SELECT ${id}::text AS id, ${c} AS country, ${d} AS description, ${v} AS vinification`
-    for (const [label, sql, word] of [
-      ['an unknown id', one1(`'test_nope'`, `'FR'::text`, nul, nul), 'not a product'],
-      ['a code outside the list', one1(`'test_wpMC1'`, `'XX'::text`, nul, nul), '249 codes'],
-      ['a blank text', one1(`'test_wpMC1'`, nul, `E'\\u00a0'::text`, nul), 'not as the contract'],
-      ['a row with no value', one1(`'test_wpMC1'`, nul, nul, nul), 'no value'],
-      ['a text longer than 1000 characters', one1(`'test_wpMC1'`, nul, `repeat('a', 1001)`, nul), 'longer than 1000'],
-      ['a text not in NFC', one1(`'test_wpMC1'`, nul, `E'Cafe\\u0301.'::text`, nul), 'not as the contract'],
-      ['an untrimmed text', one1(`'test_wpMC1'`, nul, `' Untrimmed.'::text`, nul), 'not as the contract'],
-      ['a text holding a character scrub removes', one1(`'test_wpMC1'`, nul, `E'Zero\\u200bwidth.'::text`, nul), 'not as the contract'],
-    ]) {
-      const f = copyFile(`s${label.length}`, sql)
-      const r = update(await manifestFor(`s${label.length}`, f.bytes, sql), f.file)
-      ok(r.status === 1 && lastJson(r.stdout)?.refused?.reason.includes(word) && (await cols()) === before,
-        `refused: ${label}, nothing written${r.status === 1 && lastJson(r.stdout)?.refused?.reason.includes(word) ? '' : ` (exit ${r.status}: ${r.stdout.trim()})`}`)
-    }
-    // Hand-written files: octal and hex escapes decode to UTF-8 bytes (é = C3 A9),
-    // a leading U+FEFF is KEPT (and then refused by the scrub rule, not lost into
-    // a digest mismatch), ids out of order and repeated are refused.
-    const eSql = one1(`'test_wpMC2'`, `'IT'::text`, `'Né. Hé.'::text`, nul)
-    const esc = handFile('escapes', 'test_wpMC2\tIT\tN\\303\\251. H\\xc3\\xa9.\t\\N\n')
-    const escRun = update(await manifestFor('escapes', esc.bytes, eSql), esc.file)
-    ok(escRun.status === 0, `octal (\\303\\251) and hex (\\xc3\\xa9) escapes decode to the same text the other side hashed${escRun.status === 0 ? '' : ` (${escRun.stdout.trim()})`}`)
-    const bom = handFile('bom', 'test_wpMC2\tIT\t﻿Leading mark.\t\\N\n')
-    const bomRun = update(await manifestFor('bom', bom.bytes, one1(`'test_wpMC2'`, `'IT'::text`, `E'\\ufeffLeading mark.'::text`, nul)), bom.file)
-    ok(bomRun.status === 1 && lastJson(bomRun.stdout)?.refused?.reason.includes('not as the contract'), `a field starting with U+FEFF keeps it (refused by the scrub rule, not by a digest mismatch)${bomRun.status === 1 ? '' : ` (${bomRun.stdout.trim()})`}`)
-    for (const [label, text] of [['out of order', 'test_wpMC3\tCH\t\\N\t\\N\ntest_wpMC2\tIT\t\\N\t\\N\n'], ['repeated', 'test_wpMC2\tIT\t\\N\t\\N\ntest_wpMC2\tCH\t\\N\t\\N\n']]) {
-      const f = handFile(`order${label.length}`, text)
-      const r = update(await manifestFor(`order${label.length}`, f.bytes, rowsSql, m => { m.tables[0].rows = 2; m.contentDigest.tables.wine_products.rows = 2; return m }), f.file)
-      ok(r.status === 1 && lastJson(r.stdout)?.refused?.reason.includes('strictly ascending'), `refused: ids ${label}${r.status === 1 ? '' : ` (${r.stdout.trim()})`}`)
-    }
-    await prisma.$executeRawUnsafe(`UPDATE wine_products SET country='FR' WHERE id='test_wpMC3'`)
-    const taken = update(await manifestFor('taken', good.bytes, rowsSql), good.file)
-    ok(taken.status === 1 && lastJson(taken.stdout)?.refused?.reason.includes('already holds') && lastJson(taken.stdout)?.refused?.examples?.[0] === 'test_wpMC3',
-      'refused: a target column already filled (fill NULL only), the id named')
-    await prisma.$executeRawUnsafe(`UPDATE wine_products SET country=NULL, curator_locked='{country}' WHERE id='test_wpMC3'`)
-    const locked = update(await manifestFor('locked', good.bytes, rowsSql), good.file)
-    ok(locked.status === 1 && lastJson(locked.stdout)?.refused?.reason.includes('locked by a curator') && lastJson(locked.stdout)?.refused?.examples?.[0] === 'test_wpMC3',
-      'refused: a target column a curator locked (curator_locked), the id named')
-    await prisma.$executeRawUnsafe(`UPDATE wine_products SET curator_locked='{}', description='Kept.' WHERE id='test_wpMC3'`)
-    const finalManifest = await manifestFor('final', good.bytes, rowsSql)
-    const held = {}
-    await prisma.$transaction(async (tx) => {
-      await tx.$executeRawUnsafe(`LOCK TABLE wine_products IN ACCESS EXCLUSIVE MODE`)
-      held.r = update(finalManifest, good.file, ['--apply', '--expect-db', db])
-      throw ROLLBACK
-    }, { timeout: 60_000 }).catch(e => { if (e !== ROLLBACK) held.error = String(e.message || e) })
-    ok(held.r?.status === 1 && /^error: .*55P03.*lock timeout/.test(lastJson(held.r.stdout)?.refused?.reason ?? ''),
-      `🔒 a database error (a lock timeout, 55P03) is reported with its code and message, nothing written${held.r?.status === 1 ? '' : ` (${held.error ?? held.r?.stdout})`}`)
-    const applied = update(finalManifest, good.file, ['--apply', '--expect-db', db])
-    const after = await raw(`SELECT id, country, description, vinification FROM wine_products WHERE id LIKE 'test_wpMC%' ORDER BY id`)
-    ok(applied.status === 0 && after[0].country === null && after[1].country === 'IT'
-       && after[1].description === 'Tab\there, a newline\nand a backslash \\ é ü 🍷' && after[2].country === 'CH'
-       && after[2].vinification === 'Whole-bunch fermented.' && after[2].description === 'Kept.',
-      `--apply writes exactly the file's values (COPY escapes decoded), and a \\N leaves the column as it is${applied.status === 0 ? '' : ` (exit ${applied.status}: ${applied.stdout.trim()})`}`)
-    const rerun = update(finalManifest, good.file, ['--apply', '--expect-db', db])
-    ok(rerun.status === 1 && lastJson(rerun.stdout)?.refused?.reason.includes('already holds'),
-      '…and a re-run is refused: the catalogue still matches builtOn (cd1 does not cover the three columns), and the filled targets refuse it')
-  } catch (e) {
-    ok(false, `the columns-file subsection ran (${String(e.message || e).split('\n')[0]})`)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
+  // 22h (the columns file's guarded one-off update) left with its script: the catalogue
+  // import (20261201090500) dropped curator_locked, and deliveries set those columns.
 }

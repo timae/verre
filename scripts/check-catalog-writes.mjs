@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-// CI census: every WRITE of the catalogue rows the bottle search indexes
-// (producers, wine_products, product_producers) and of the search tables
-// themselves (catalog_search_docs, catalog_search_producer_docs,
-// catalog_search_words) goes through lib/catalogWrite.ts (catalogue model
-// change step 7b, ruling 6).
+// CI census: every WRITE of the catalogue (producers, wine_products,
+// product_producers, wine_vintages, product_eans) and of the search tables
+// (catalog_search_docs, catalog_search_producer_docs, catalog_search_words)
+// goes through lib/catalogWrite.ts (catalogue model change step 7b, ruling 6;
+// extended to the years and the EANs by the catalogue import, build plan § 9:
+// the import's writers live there too).
 //
 // Why: the search docs are kept current by OUR writes, in the same transaction
 // as the row they describe (a renamed wine, a new producer). A write elsewhere
 // leaves a doc saying something the catalogue no longer says: the read joins the
 // catalogue live, so a stale doc can never SHOW a removed or renamed wine, but
 // it can fail to FIND one. One chokepoint beats discipline; this makes "does the
-// new write re-index?" a reviewed question. Writers outside the app (a
+// new write re-index?" a reviewed question. (Every catalogue change is ALSO
+// journalled by the database's triggers, 20261201090300, whoever writes it; the
+// chokepoint is about the search docs, the gate and the origin mark.) Writers outside the app (a
 // catalogue load, psql) are what the rebuild and its drift report are for
 // (scripts/rebuild-catalog-search.mts); migrations are out of scope.
 //
@@ -36,12 +39,7 @@ import { execSync } from 'node:child_process'
 
 const ALLOWED = ['lib/catalogWrite.ts']
 // file → the number of write sites expected there, and why each may write.
-const EXPECTED = {
-  // The columns file's guarded update (the catalogue-maintenance side's file 2):
-  // country / description / vinification only, never a searched column (not a
-  // name, not the region), so no doc can go stale through it.
-  'scripts/catalog-columns-update.mjs': 1,
-}
+const EXPECTED = {}
 
 const inScope = (f) =>
   (f.startsWith('app/') || f.startsWith('lib/') || f.startsWith('components/') || (f.startsWith('scripts/') && !f.startsWith('scripts/tests/'))) &&
@@ -51,11 +49,11 @@ const stripComments = (src) => src
   .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
   .replace(/(^|[^:'"`\\])\/\/[^\n]*/g, (m, p) => p + ' '.repeat(m.length - p.length))
 
-const TABLES = 'producers|wine_products|product_producers|catalog_search_docs|catalog_search_producer_docs|catalog_search_words'
+const TABLES = 'producers|wine_products|product_producers|wine_vintages|product_eans|catalog_search_docs|catalog_search_producer_docs|catalog_search_words'
 const T = `(?:"?public"?\\s*\\.\\s*)?"?(?:${TABLES})"?(?![\\w])`
 const RAW = new RegExp(`\\b(?:INSERT\\s+INTO|UPDATE|DELETE\\s+FROM|COPY|MERGE\\s+INTO)\\s+(?:ONLY\\s+)?${T}|\\bTRUNCATE\\s+(?:TABLE\\s+)?(?:ONLY\\s+)?(?:[\\w."]+\\s*,\\s*)*${T}`, 'gi')
-const DELEGATE = /\.\s*(?:producer|wineProduct|productProducer|catalogSearchDoc|catalogSearchProducerDoc|catalogSearchWord)\s*\.\s*(?:create|createMany|createManyAndReturn|update|updateMany|updateManyAndReturn|upsert|delete|deleteMany)\s*\(/g
-const NESTED = /\b(?:product|producer|producers|products|tombstones|target|wineProduct)\s*:\s*\{\s*(?:create|createMany|connectOrCreate|upsert|update|updateMany|delete|deleteMany)\s*:/g
+const DELEGATE = /\.\s*(?:producer|wineProduct|productProducer|wineVintage|productEan|catalogSearchDoc|catalogSearchProducerDoc|catalogSearchWord)\s*\.\s*(?:create|createMany|createManyAndReturn|update|updateMany|updateManyAndReturn|upsert|delete|deleteMany)\s*\(/g
+const NESTED = /\b(?:product|producer|producers|products|tombstones|target|wineProduct|vintage|vintages|catalogVintage|eans)\s*:\s*\{\s*(?:create|createMany|connectOrCreate|upsert|update|updateMany|delete|deleteMany)\s*:/g
 
 export function writeSites(source) {
   const src = stripComments(source)
@@ -93,6 +91,13 @@ function selfTest() {
     ['nested create', "prisma.bookmark.create({ data: { product: { create: { name: 'x' } } } })"],
     ['nested connectOrCreate', "prisma.bookmark.update({ data: { product: { connectOrCreate: { where, create } } } })"],
     ['nested producers', "tx.wineProduct.create({ data: { producers: { create: [{ producerId }] } } })"],
+    ['raw year update', "tx.$executeRaw`UPDATE wine_vintages SET product_id = ${p} WHERE id = ${v}`"],
+    ['raw year insert', "sql`INSERT INTO public.wine_vintages (id, product_id, year) VALUES ($1, $2, $3)`"],
+    ['raw ean delete', "sql`DELETE FROM product_eans WHERE product_id = ${id}`"],
+    ['raw ean upsert', "sql`INSERT INTO \"product_eans\" (ean, product_id) VALUES ($1, $2) ON CONFLICT (ean) DO UPDATE SET last_seen = now()`"],
+    ['year delegate', "await tx.wineVintage.update({ where: { id }, data: { abv } })"],
+    ['ean delegate', "await tx.productEan.deleteMany({ where: { productId } })"],
+    ['nested vintage', "tx.wineProduct.update({ data: { vintages: { create: { year: 2020 } } } })"],
   ]
   const mustNot = [
     ['a read', "prisma.$queryRaw`SELECT id FROM producers WHERE id = ${id}`"],
@@ -105,6 +110,10 @@ function selfTest() {
     ['a similar table', "sql`INSERT INTO producers_backup (id) VALUES (1)`"],
     ['for update', "sql`SELECT id FROM wine_products WHERE id = ANY($1) FOR NO KEY UPDATE`"],
     ['the review items', "sql`DELETE FROM catalog_review_items WHERE entity_id = ${id}`"],
+    ['a year read', "sql`SELECT id FROM wine_vintages WHERE product_id = ${p} FOR UPDATE`"],
+    ['a save\'s year link', "tx.$executeRaw`UPDATE bookmarks SET vintage_id = ${v} WHERE id = ${b}`"],
+    ['a year column', "prisma.bookmark.update({ where: { id }, data: { vintage: '2019' } })"],
+    ['a year delegate read', "await tx.wineVintage.findFirst({ where: { productId } })"],
   ]
   const bad = [
     ...must.filter(([, src]) => writeSites(src).length === 0).map(([n]) => `missed a write: ${n}`),
