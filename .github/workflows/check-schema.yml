@@ -11,17 +11,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # The suites run in six groups, one runner each, instead of in one row:
+  # about 4 minutes instead of 12 (release B alone is the longest group).
+  # Every group runs the setup steps (checkout, Node, npm ci, the Prisma
+  # client, the test database, the migration chain) against its OWN Postgres +
+  # Redis, so no suite sees another group's rows. Each suite step carries
+  # `if: matrix.group == '…'`: a new suite step names exactly ONE group
+  # (scripts/check-ci-groups.mjs fails the run otherwise, and pins the steps
+  # that must share a group). Inside a group the steps run in the order of
+  # this file. The `check` job at the end is the one status for all of them.
+  suites:
     runs-on: ubuntu-latest
+    # A group takes about 4 minutes; this only bounds a hang in a step without
+    # a timeout of its own (npm ci, the build).
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [schema-api, catalogue-search, catalogue-writes, sessions, profile, rehydration-b]
     steps:
       - uses: actions/checkout@v7
 
+      # A misspelt or missing group would skip a suite in every group with the
+      # `check` job still green. Needs no install, so it runs first, in every group.
+      - name: CI groups are well-formed
+        run: node scripts/check-ci-groups.mjs
+
       - uses: actions/setup-node@v7
+        id: node
         with:
           node-version: '24'
-          cache: npm
+          # No npm download cache: on a hit below nothing is downloaded, and its
+          # restore alone took 22 s.
+          package-manager-cache: false
 
-      - run: npm ci
+      # node_modules exactly as `npm ci` leaves it (patch-package applied),
+      # restored instead of a fresh install while nothing that shapes the tree
+      # changed: the lockfile, the manifests (the postinstall), patches/,
+      # .npmrc, the exact Node (and so npm) version, the runner image (Prisma's
+      # engines are picked by the system's OpenSSL). No restore-keys: a partial
+      # match is a different tree, and `npm ci` would be skipped on top of it.
+      # Bump v1 to throw every entry away. A PR reads main's entries and its own.
+      - name: Runner image
+        id: image
+        run: echo "os=$ImageOS" >> "$GITHUB_OUTPUT"
+
+      - name: Restore node_modules
+        id: nm
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            packages/*/node_modules
+          key: nm-v1-${{ steps.image.outputs.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json', 'package.json', 'apps/*/package.json', 'packages/*/package.json', 'patches/**', '.npmrc') }}
+
+      - if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci
+
+      # Saved right after the install, before `prisma generate` or the build
+      # writes into the tree, and by ONE group: the one with the most time to
+      # spare, so a miss never adds the upload to the longest group.
+      - name: Save node_modules
+        if: matrix.group == 'profile' && steps.nm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            packages/*/node_modules
+          key: ${{ steps.nm.outputs.cache-primary-key }}
 
       # 🔒 Prisma does NOT wrap migration SQL in a transaction — measured: a file
       # whose third statement fails leaves the first two COMMITTED. So a
@@ -33,6 +92,7 @@ jobs:
       # files, and a non-atomic migration should be caught before anything is
       # applied anywhere.
       - name: Migrations are transactional
+        if: matrix.group == 'schema-api'
         run: node scripts/check-migration-transactions.mjs
 
       # Compare the committed migrations directory against schema.prisma.
@@ -51,6 +111,7 @@ jobs:
       # other v7 destination, `--to-config-datasource`, would introspect a
       # live database and change what this gate means).
       - name: Check schema and migrations are in sync
+        if: matrix.group == 'schema-api'
         run: |
           npx prisma migrate diff \
             --from-migrations prisma/migrations \
@@ -96,6 +157,7 @@ jobs:
       # contract drift should fail fast rather than after several minutes of
       # integration tests.
       - name: Catalog contract CHECK constraints
+        if: matrix.group == 'schema-api'
         run: node scripts/check-catalog-contract-checks.mjs
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
@@ -108,6 +170,7 @@ jobs:
       # forgot instead of deleting or clearing user history. Negative control:
       # catalog-schema-integration.mjs § 22.
       - name: Catalog inbound foreign keys are NO ACTION
+        if: matrix.group == 'schema-api'
         run: node scripts/check-catalog-inbound-fks.mjs
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
@@ -116,6 +179,7 @@ jobs:
       # `ratings_session_rater_known` — account deletion is structured around
       # it). Same blind spot as above, same remedy: a committed snapshot.
       - name: Session-record CHECK constraints
+        if: matrix.group == 'schema-api'
         run: node scripts/check-session-record-checks.mjs
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
@@ -125,6 +189,7 @@ jobs:
       # Prisma's executeRaw cannot accept). ubuntu-latest ships psql, and the
       # "Create the integration-test database" step above already relies on it.
       - name: Catalog schema invariants
+        if: matrix.group == 'schema-api'
         run: node scripts/tests/catalog-schema-integration.mjs
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
@@ -135,6 +200,7 @@ jobs:
       # counter, no gap after a rollback, refusal above READ COMMITTED). Plain `pg`
       # clients: the concurrency cases order several connections' COMMITs by hand.
       - name: Catalogue change journal
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/catalog-feed-integration.mts
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
@@ -145,6 +211,7 @@ jobs:
       # verifier accepts each and refuses every cross-pairing), the verifier's refusals,
       # the key config, the pull's query parsing and wire allow-lists.
       - name: Catalogue API units
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/catalog-import-units.mts
 
       # The pull and the import against a real Postgres + Redis (routes in-process, the
@@ -155,6 +222,7 @@ jobs:
       # lifecycle op, bottles and saves follow, guest moments, and the grouped executor
       # against the row-by-row one (a differential).
       - name: Catalogue API (pull + import)
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/catalog-import-integration.mts
         timeout-minutes: 5
         env:
@@ -167,6 +235,7 @@ jobs:
       # staff_roles` would test only the DB trigger and would report the
       # cross-path race as covered while never touching the app path.
       - name: Last-admin concurrency
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/staff-role-concurrency.mjs
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
@@ -183,6 +252,7 @@ jobs:
       # explained a hand-written copy of the query instead of the shared
       # predicate builder.
       - name: Catalog add-flow and search
+        if: matrix.group == 'catalogue-search'
         run: npx tsx scripts/tests/catalog-addflow-integration.mjs
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
@@ -194,6 +264,7 @@ jobs:
       # the row rule), the rebuild's drift report, plans on a 30k fixture and
       # statement counts. Seeds and deletes its own marked rows; runs the rebuild.
       - name: Catalogue bottle search (catalogue model change step 7b)
+        if: matrix.group == 'catalogue-search'
         run: npx tsx scripts/tests/catalog-bottle-search.mts
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/catalog_test
@@ -215,6 +286,7 @@ jobs:
       # reverting any of the fixes fails the matching section. AUTH_SECRET is
       # any string — BA signs the cookie with it and verifies in-process.
       - name: Native session lifetime
+        if: matrix.group == 'sessions'
         run: npx tsx scripts/tests/ba-session-lifetime.mjs
         timeout-minutes: 5
         env:
@@ -228,6 +300,7 @@ jobs:
       # regression. This one gets a database whose DEFAULT zone is
       # Europe/Zurich (the suite refuses to run otherwise).
       - name: Create the time-zone test database (default zone Europe/Zurich)
+        if: matrix.group == 'schema-api'
         run: |
           psql "postgres://prisma:prisma@localhost:5432/postgres" -c 'CREATE DATABASE tz_test'
           psql "postgres://prisma:prisma@localhost:5432/postgres" -c "ALTER DATABASE tz_test SET timezone TO 'Europe/Zurich'"
@@ -235,11 +308,13 @@ jobs:
           PGPASSWORD: prisma
 
       - name: Apply the migration chain to the time-zone database
+        if: matrix.group == 'schema-api'
         run: npx prisma migrate deploy
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/tz_test
 
       - name: Prisma session time zone is UTC
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/pg-timezone-integration.mjs
         env:
           DATABASE_URL: postgres://prisma:prisma@localhost:5432/tz_test
@@ -251,6 +326,7 @@ jobs:
       # schedules, the old-writer compatibility case and the delete registry.
       # Real route handlers + lib against this Postgres + the throwaway Redis.
       - name: Redis rehydration — release A (additive)
+        if: matrix.group == 'sessions'
         run: npx tsx scripts/tests/redis-rehydration-additive.mts
         timeout-minutes: 10
         env:
@@ -263,8 +339,10 @@ jobs:
       # schedules (pause hooks + "assert B blocked"), deletion races and worker
       # kills, fencing, the publication generation vs zombie rebuilds, eviction
       # belts, the D1 blind crash, code recycling and the CHECK + B's migration
-      # body. Runs on the same database after the additive suite.
+      # body. Its own group: it needs nothing the additive suite leaves behind
+      # (green alone on a fresh database, 2026-12-02).
       - name: Redis rehydration — release B (cutover)
+        if: matrix.group == 'rehydration-b'
         run: npx tsx scripts/tests/redis-rehydration-cutover.mts
         timeout-minutes: 15
         env:
@@ -283,6 +361,7 @@ jobs:
       # promotion race, the old-tab 409, the build id, the census gate, and the
       # PREVIOUS release's mirror (copied from main) over a new-projected line-up.
       - name: Occurrence persistence (catalogue model change step 3)
+        if: matrix.group == 'sessions'
         run: npx tsx scripts/tests/occurrence-persistence.mts
         timeout-minutes: 10
         env:
@@ -300,6 +379,7 @@ jobs:
       # snapshot, and the interleaved concurrent PATCH (release condition 6: two
       # real overlapping requests through mutationHooks).
       - name: Catalogue on every write (catalogue model change step 4)
+        if: matrix.group == 'catalogue-writes'
         run: npx tsx scripts/tests/catalog-every-write.mts
         timeout-minutes: 10
         env:
@@ -318,6 +398,7 @@ jobs:
       # the line-up's per-viewer `saved`; Saved as one wine with its vintages;
       # merges followed on every match; D8 in one helper; the purge's clearing.
       - name: Catalogue cravings (catalogue model change step 5)
+        if: matrix.group == 'catalogue-writes'
         run: npx tsx scripts/tests/catalog-cravings.mts
         timeout-minutes: 10
         env:
@@ -339,9 +420,11 @@ jobs:
       # its attempt, no deadlock against account deletion), the migration's
       # backfill run verbatim over rows written the old way, and the save limit.
       - name: Rating writes census (the version check)
+        if: matrix.group == 'schema-api'
         run: node scripts/check-rating-writes.mjs
 
       - name: Rating saves (merge, versions, once-per-rating XP, the save limit)
+        if: matrix.group == 'profile'
         run: npx tsx scripts/tests/rating-saves-integration.mts
         timeout-minutes: 10
         env:
@@ -404,6 +487,7 @@ jobs:
       # deadlines, account deletion's lock order, the budgets, the flags),
       # the cascade, SYSTEM_DEFAULTS, the membership-write census.
       - name: You profile (tiles, retention, profile images, settings, public ids, moment visibility)
+        if: matrix.group == 'profile'
         run: npx tsx scripts/tests/you-profile-integration.mts
         timeout-minutes: 12
         env:
@@ -416,6 +500,7 @@ jobs:
       # chunked forms, the NEXTAUTH_SECRET-only deploy) and the NextAuth
       # /api/auth/session wrapper (the public id, no userSessionId).
       - name: Public ids (proxy + NextAuth session)
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/public-ids-web.mts
         timeout-minutes: 3
         env:
@@ -435,11 +520,13 @@ jobs:
       # AUTH_SECRET only quiets Better Auth's "default secret" log line while
       # Next collects page data; the build passes without it.
       - name: Build the web app
+        if: matrix.group == 'schema-api'
         run: npm run build
         env:
           AUTH_SECRET: ci-only-usernames-web-secret-0123456789
 
       - name: Usernames (the /@name rewrite against the built server)
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/usernames-web.mts
         timeout-minutes: 5
         env:
@@ -454,6 +541,7 @@ jobs:
       # noindex, the "Open in Verre" href exactly `io.verre.app://l/<link>`, no
       # other-origin URL, no Set-Cookie; malformed: no button; flag off: 404.
       - name: Moment Visibility (the /l/ page against the built server)
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/moment-link-web.mts
         timeout-minutes: 5
         env:
@@ -470,6 +558,7 @@ jobs:
       # its feed echo, merge then unmerge, replays, a dropped answer, every refusal code, a
       # resync after cursor_expired, the pull limit. 🔒 Part of every Next upgrade.
       - name: Catalogue API (signed requests against the built server)
+        if: matrix.group == 'schema-api'
         run: npx tsx scripts/tests/catalog-import-sender.mts
         timeout-minutes: 5
         env:
@@ -477,6 +566,15 @@ jobs:
           REDIS_URL: redis://localhost:6379
           AUTH_SECRET: ci-only-catalog-import-secret-0123456789
 
+    # The runner waits for both services to report healthy before the first
+    # step. Probes come every second only while a service is STARTING (until
+    # its first healthy probe; checked on Docker 29), then every 5 minutes: Docker
+    # keeps probing for the container's whole life, and a probe's PING shows
+    # up in the Redis MONITOR windows of the rehydration suites, which assert
+    # every command they see (a plain 2 s interval failed release B's "second
+    # dry run" check, 2026-12-02). pg_isready over TCP: the image's
+    # first-start init server listens only on its socket, so it can't pass
+    # for the real one.
     services:
       # The add-flow suite drives lib/session.ts's real Redis→Postgres wine
       # writers (mirrorLineup / reassignProvenance) and addWineToSession.
@@ -492,9 +590,11 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+          --health-start-period 120s
+          --health-start-interval 1s
+          --health-interval 300s
+          --health-timeout 2s
+          --health-retries 3
       postgres:
         image: postgres:17-alpine
         env:
@@ -504,7 +604,26 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U prisma -d shadow"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+          --health-cmd "pg_isready -h 127.0.0.1 -U prisma -d shadow"
+          --health-start-period 120s
+          --health-start-interval 1s
+          --health-interval 300s
+          --health-timeout 2s
+          --health-retries 3
+
+  # One status for the workflow, under the name the single job had (`check`):
+  # red unless every group passed. `always()` so it reports a failed, cancelled
+  # or skipped group as red instead of being skipped itself (a skipped required
+  # check would count as passed). So a run the concurrency block cancels for a
+  # newer commit shows a red `check` too.
+  check:
+    needs: suites
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every group passed
+        env:
+          RESULT: ${{ needs.suites.result }}
+        run: |
+          echo "suites: $RESULT"
+          test "$RESULT" = success
