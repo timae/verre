@@ -38,11 +38,49 @@ jobs:
         run: node scripts/check-ci-groups.mjs
 
       - uses: actions/setup-node@v7
+        id: node
         with:
           node-version: '24'
-          cache: npm
+          # No npm download cache: on a hit below nothing is downloaded, and its
+          # restore alone took 22 s.
+          package-manager-cache: false
 
-      - run: npm ci
+      # node_modules exactly as `npm ci` leaves it (patch-package applied),
+      # restored instead of a fresh install while nothing that shapes the tree
+      # changed: the lockfile, the manifests (the postinstall), patches/,
+      # .npmrc, the exact Node (and so npm) version, the runner image (Prisma's
+      # engines are picked by the system's OpenSSL). No restore-keys: a partial
+      # match is a different tree, and `npm ci` would be skipped on top of it.
+      # Bump v1 to throw every entry away. A PR reads main's entries and its own.
+      - name: Runner image
+        id: image
+        run: echo "os=$ImageOS" >> "$GITHUB_OUTPUT"
+
+      - name: Restore node_modules
+        id: nm
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            packages/*/node_modules
+          key: nm-v1-${{ steps.image.outputs.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json', 'package.json', 'apps/*/package.json', 'packages/*/package.json', 'patches/**', '.npmrc') }}
+
+      - if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci
+
+      # Saved right after the install, before `prisma generate` or the build
+      # writes into the tree, and by ONE group: the one with the most time to
+      # spare, so a miss never adds the upload to the longest group.
+      - name: Save node_modules
+        if: matrix.group == 'profile' && steps.nm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            packages/*/node_modules
+          key: ${{ steps.nm.outputs.cache-primary-key }}
 
       # 🔒 Prisma does NOT wrap migration SQL in a transaction — measured: a file
       # whose third statement fails leaves the first two COMMITTED. So a
@@ -528,6 +566,10 @@ jobs:
           REDIS_URL: redis://localhost:6379
           AUTH_SECRET: ci-only-catalog-import-secret-0123456789
 
+    # The runner waits for both services to report healthy before the first
+    # step, and the first probe comes one interval after the start: 2 s, not 10.
+    # pg_isready over TCP: the image's first-start init server listens only on
+    # its socket, so it can't pass for the real one.
     services:
       # The add-flow suite drives lib/session.ts's real Redis→Postgres wine
       # writers (mirrorLineup / reassignProvenance) and addWineToSession.
@@ -543,9 +585,9 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
       postgres:
         image: postgres:17-alpine
         env:
@@ -555,10 +597,10 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U prisma -d shadow"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+          --health-cmd "pg_isready -h 127.0.0.1 -U prisma -d shadow"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
 
   # One status for the workflow, under the name the single job had (`check`):
   # red unless every group passed. `always()` so it reports a failed, cancelled
