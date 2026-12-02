@@ -104,6 +104,10 @@ try {
 
   console.log('\n§ 2 the NextAuth session route')
   const email = `pubids-web-${Date.now()}@example.test`
+  // The canary below looks for the user's integer in the raw response, which only proves something for a
+  // distinctive integer: on a fresh database the id is 1 or 12, which any timestamp contains. Same range as
+  // the You profile suite's fixtures (this suite used to run after it and borrowed its setval).
+  await prisma.$queryRaw`SELECT setval('users_id_seq', GREATEST(900000000, (SELECT COALESCE(max(id), 0) FROM users)))`
   const user = await prisma.user.create({ data: { name: 'Web Wren', email }, select: { id: true, publicId: true } })
   const us = await prisma.userSession.create({ data: { userId: user.id, deviceLabel: 'test' }, select: { id: true } })
   const tok = await mint({ id: String(user.id), userSessionId: us.id, sub: String(user.id) }, 'authjs.session-token')
