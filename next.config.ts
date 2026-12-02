@@ -40,6 +40,9 @@ const config: NextConfig = {
   output: 'standalone',
   experimental: {
     serverActions: { allowedOrigins: ['localhost:8080', ...extraOrigins] },
+    // Turbopack's build cache (~180 MB) speeds up a local rebuild; the image
+    // build (VERRE_IMAGE_BUILD, Dockerfile) never reuses it, so it skips writing it.
+    turbopackFileSystemCacheForBuild: process.env.VERRE_IMAGE_BUILD !== '1',
   },
   async headers() {
     return [

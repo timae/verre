@@ -41,7 +41,11 @@ export function createFailFastRedis({ url = REDIS_URL, connectTimeoutMs = 2000 }
 }
 export type FailFastRedis = ReturnType<typeof createFailFastRedis>
 
-if (!redis.isOpen) redis.connect()
+// Not while `next build` collects page data (it imports every route, in
+// several workers, with no Redis to reach): each refused connect logged a
+// 26-line error, and they pushed the image build's timings out of the log.
+// NEXT_PHASE is read at run time; the server never runs in that phase.
+if (!redis.isOpen && process.env.NEXT_PHASE !== 'phase-production-build') redis.connect()
 
 if (process.env.NODE_ENV !== 'production') globalForRedis.redis = redis
 

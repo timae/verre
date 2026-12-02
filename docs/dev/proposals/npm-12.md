@@ -25,7 +25,7 @@ Bumping any of the four would mean re-approving it, because approvals are versio
 - **Expo tooling under npm 12**: `expo install`, `npx expo export`, the Mac's `npm install` + Xcode build, EAS.
 - Whether the repo's own root `postinstall` (patch-package) still runs. npm 12 is reported to block dependency scripts only, not the project's own; unverified.
 - Lockfile churn when npm 12 rewrites `package-lock.json`.
-- How to pin and install npm 12 in the three places that run npm: the Dockerfile's builder stage, the CI workflows (`setup-node` brings npm 11), and the Mac. A `packageManager` field, or an explicit install step.
+- How to pin and install npm 12 in the three places that run npm: the Dockerfile's two installs (the builder's, and `/migrate`'s from `deploy/migrate/package.json`, whose `prisma` and `@prisma/engines` scripts fetch the schema engine: it needs its own `allowScripts`), the CI workflows (`setup-node` brings npm 11), and the Mac. A `packageManager` field, or an explicit install step.
 - Any `ignore-scripts=true` setting, which is reported to silently override the allowlist. Check every `.npmrc`.
 - npm 12's other new defaults (a minimum release age for new versions is reported) and whether they affect Deplo.io builds.
 
