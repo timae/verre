@@ -7,6 +7,7 @@ import { ContractNeedsLease, type Fence, type MutationCtx } from '@/lib/sessionM
 import type { WineMeta } from '@/lib/session'
 import { loadEntries, entryKey, type EntrySnapshot } from '@/lib/catalogEntries'
 import { copyRatingVersions } from '@/lib/ratingVersions'
+import { assertCatalogGate } from '@/lib/catalogLock'
 
 // Occurrence persistence (docs/dev/proposals/wine-catalog-model-change.md § 8a;
 // build step 3). In a Postgres-backed moment the RECORD decides every bottle
@@ -183,6 +184,7 @@ export async function reconcileLineup(
 ): Promise<number | null> {
   const row = ctx.row!
   if (row.lineupRevision !== null) return row.lineupRevision
+  assertCatalogGate(tx, 'reconcileLineup')
   const prep = await prepareCachedLineup(tx, row.id, await redis.get(k.wines(row.code)))
   if (prep !== null) {
     const { clean, renames } = prep
@@ -341,6 +343,7 @@ async function sanitizeForRecord(tx: Prisma.TransactionClient, wines: WineMeta[]
 // would not change. Clamped to the column widths like the old mirror, so one
 // over-long field never fails the whole copy.
 export async function copyLineup(tx: Prisma.TransactionClient, sessionId: number, wines: WineMeta[]): Promise<void> {
+  assertCatalogGate(tx, 'copyLineup')
   if (wines.length === 0) return
   const adderIds = [...new Set(wines.map(w => w.addedByIdentityId).filter((id): id is string => !!id && /^u:\d{1,18}$/.test(id)).map(id => Number(id.slice(2))))]
   const liveAdders = new Set<string>()
@@ -429,6 +432,7 @@ export async function bumpLineupRevision(tx: Prisma.TransactionClient, sessionId
 export async function insertOccurrence(
   tx: Prisma.TransactionClient, sessionId: number, w: WineMeta, at: number | null, entry?: EntrySnapshot,
 ): Promise<'inserted' | 'mine' | 'conflict'> {
+  assertCatalogGate(tx, 'insertOccurrence')
   let adder = w.addedByIdentityId ?? null, adderName = w.addedByDisplayName?.slice(0, 64) ?? null
   if (adder && /^u:\d{1,18}$/.test(adder)) {
     const live = await tx.$queryRaw<{ id: number }[]>`SELECT id FROM users WHERE id = ${Number(adder.slice(2))} FOR KEY SHARE`
@@ -475,6 +479,7 @@ export async function relinkOccurrence(
   tx: Prisma.TransactionClient, sessionId: number | null, id: string,
   link: { productId: string; vintageId: string | null }, s: EntrySnapshot,
 ): Promise<number> {
+  assertCatalogGate(tx, 'relinkOccurrence')
   return tx.$executeRaw`
     UPDATE wines SET name = ${s.name.slice(0, 255)}, producer = ${cut(s.producer, 255)}, vintage = ${cut(s.vintage, 4)},
       grape = ${cut(s.grape, 255)}, style = ${cut(s.type, 64)}, colour = ${s.colour}, sparkling = ${s.sparkling}, abv = ${s.abv}::numeric,

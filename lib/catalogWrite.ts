@@ -2,6 +2,7 @@ import { nanoid } from 'nanoid'
 import { prisma } from '@/lib/prisma'
 import type { Prisma } from '@prisma/client'
 import { scrub, cleanUrl, cleanCountry } from '@/lib/textSafe'
+import { assertCatalogGate, markOrigin } from '@/lib/catalogLock'
 
 // ── catalogWrite: THE catalog mutation chokepoint ──────────────────────────
 //
@@ -298,6 +299,7 @@ export async function createProducer(
   addedBy: number | null,
   tx: Prisma.TransactionClient,
 ): Promise<{ id: string }> {
+  assertCatalogGate(tx, 'createProducer')
   const data = {
     id: nanoid(21),
     name: requiredName(input.name, 'producer name'),
@@ -316,6 +318,9 @@ export async function createProducer(
     addedBy,
   }
   const client = tx
+  // A user's mint is an app change on the feed (an import or a fixture, no
+  // user, marks its own or none: lib/catalogLock.ts).
+  if (addedBy !== null) await markOrigin(tx)
   // 🔒 name_folded / region_folded are GENERATED ALWAYS columns and are NOT in
   // `data`. The Prisma client exposes them as optional inputs, but Postgres
   // rejects any supplied value with 428C9 — a loud runtime error rather than
@@ -361,7 +366,9 @@ export async function createProduct(
   // clear error path rather than a constraint violation.
   const collaborators = [...new Set(collaboratorIds)].filter(p => p && p !== input.producerId)
 
+  assertCatalogGate(tx, 'createProduct')
   const run = async (t: Prisma.TransactionClient) => {
+    if (addedBy !== null) await markOrigin(t)
     // The adder's user row FIRST (the key the product's `added_by` takes anyway,
     // FOR KEY SHARE): before the producer lock below, an account deletion of
     // the adder (users row, then its producers' `added_by` SET NULL) and this
@@ -438,6 +445,7 @@ export async function createVintage(
   opts?: { grapes?: string[] },
 ): Promise<{ id: string }> {
   if (!productId) throw new CatalogValidationError('productId is required')
+  assertCatalogGate(tx, 'createVintage')
   // 🔒 PRESENCE DETERMINES INTENT. An earlier version normalized an override
   // equal to the product's grapes back to inherit, as a belt against a client
   // posting the field unconditionally. That was WRONG twice over:
@@ -462,6 +470,7 @@ export async function createVintage(
     addedBy,
   }
   const client = tx
+  if (addedBy !== null) await markOrigin(tx)
   await client.wineVintage.create({ data, select: { id: true } })
   await recordUserMint(tx, 'vintage', data.id, addedBy)
   return { id: data.id }
@@ -501,6 +510,8 @@ export function normalizeAbv(raw: unknown): number | null {
 // vintage the pick resolved to, before the entry is read for the snapshot: the
 // reporter's bottle carries the value through the normal snapshot.
 export async function reportVintageAbv(tx: Prisma.TransactionClient, vintageId: string, abv: number, userId: number): Promise<void> {
+  assertCatalogGate(tx, 'reportVintageAbv')
+  await markOrigin(tx)
   await tx.$executeRaw`
     INSERT INTO catalog_review_items (entity_type, entity_id, reason, abv, reported_by)
     SELECT 'vintage', v.id, 'user-abv', ${abv}::numeric, ${userId}
@@ -558,12 +569,13 @@ function productStyle(raw: unknown, category: string): string | null {
 // enforces, each of which is a way a raw body value goes wrong:
 //
 //   1. The product exists.
-//   2. The vintage, if given, BELONGS TO that product. The database enforces
-//      this structurally too (composite FK on (vintage_id, product_id)), but
-//      failing here yields a 400 instead of a 500 from a constraint.
-//   3. Neither is a tombstone or a junk verdict. Linking new tasting data to a
-//      `linked` row points it at an entry already merged away; `rejected` has
-//      left the public catalog. Both resolve badly forever after.
+//   2. The vintage, if given, BELONGS TO that product's merge family. The
+//      database enforces the stored pair structurally too (composite FK on
+//      (vintage_id, product_id)), but failing here yields a 400 instead of a
+//      500 from a constraint.
+//   3. A merged-away (`linked`) id is FOLLOWED to its survivor, which is what
+//      gets stored; a retired (`rejected`) entry, or a wine whose effective
+//      lead producer is retired, has left the public catalog and is denied.
 //   4. `vintageId` without `productId` is invalid — the DB CHECK says so, and
 //      the composite FK alone would NOT catch it (MATCH SIMPLE skips whenever
 //      any column is null).
@@ -628,10 +640,6 @@ export async function resolveCatalogLink(
   // safe to be specific about — they reveal nothing about which ids exist.
   if (!p && v) throw new CatalogValidationError('vintageId requires productId')
 
-  const product = await db.wineProduct.findUnique({
-    where: { id: p! },
-    select: { id: true, status: true, scope: true },
-  })
   // 🔒 ONE MESSAGE FOR EVERY "no, you may not link to that" OUTCOME.
   //
   // Distinguishing "no such id" / "it's owned" / "it's rejected" / "wrong
@@ -646,21 +654,70 @@ export async function resolveCatalogLink(
   // but not for you". The specific reason is still available server-side for
   // debugging — see the console.warn below.
   const deny = denyCatalogRef
+  // 🔒 PICKS FOLLOW MERGES, STRICTLY (contract v1 § 5.2; catalogue import plan
+  // § 7.4): the picked wine and the picked year resolve to their survivors (a
+  // list built before a merge still picks the right entry), and the bottle
+  // stores the survivor. Every pick needs a SHARED, LINKABLE effective wine
+  // whose effective lead producer is not rejected; a year must resolve to a
+  // linkable year of the picked wine's merge family. Anything else is the one
+  // denial: a missing or retired year, an unrelated pair (even one with the
+  // same year number), a year moved to another wine since the list was built.
+  // The same-year / wine-grain fallback belongs to a COPIED link only
+  // (lib/catalogEntries.ts `linkableLink`), never to a pick.
+  const { resolveEffectiveIds } = await import('@/lib/catalogEntries')
+  type ProductRow = { id: string; status: string; scope: string; links_to: string | null; lead: string | null; lead_status: string | null; lead_links_to: string | null }
+  const readProduct = async (id: string) => (await db.$queryRaw<ProductRow[]>`
+    SELECT wp.id, wp.status, wp.scope, wp.links_to, pr.id AS lead, pr.status AS lead_status, pr.links_to AS lead_links_to
+      FROM wine_products wp
+      LEFT JOIN product_producers pp ON pp.product_id = wp.id AND pp.role = 'lead'
+      LEFT JOIN producers pr ON pr.id = pp.producer_id
+     WHERE wp.id = ${id}`)[0]
+  let product = await readProduct(p!)
   if (!product) throw deny(`unknown productId ${p}`)
+  if (product.links_to) {
+    const eff = (await resolveEffectiveIds('wine_products', [product.id], db)).get(product.id)!
+    product = await readProduct(eff)
+    if (!product) throw deny(`product ${p} resolves to a missing ${eff}`)
+  }
+  // A chain that ends on a tombstone (a cycle or past the depth cap) reads
+  // `linked` here: denied with the rest.
   if (!LINKABLE_STATUSES.includes(product.status)) throw deny(`product is ${product.status}`)
   // A future `owned` entry is not public catalog data; a session wine linking
   // to one would leak it through every surface that renders the link.
   if (product.scope !== SHARED_SCOPE) throw deny(`product scope is ${product.scope}`)
+  if (!product.lead) throw deny(`product ${product.id} has no lead`)
+  let leadStatus = product.lead_status
+  if (product.lead_links_to) {
+    const effLead = (await resolveEffectiveIds('producers', [product.lead], db)).get(product.lead)!
+    leadStatus = (await db.$queryRaw<{ status: string }[]>`SELECT status FROM producers WHERE id = ${effLead}`)[0]?.status ?? null
+  }
+  if (!leadStatus || !LINKABLE_STATUSES.includes(leadStatus)) throw deny(`lead producer is ${leadStatus ?? 'missing'}`)
   if (!v) return { productId: product.id, vintageId: null }
 
-  const vintage = await db.wineVintage.findUnique({
-    where: { id: v },
-    select: { id: true, productId: true, status: true },
-  })
-  if (!vintage) throw deny(`unknown vintageId ${v}`)
-  if (vintage.productId !== product.id) throw deny('vintage belongs to a different product')
+  type VintageRow = { id: string; product_id: string; status: string; links_to: string | null }
+  const readVintage = async (id: string) => (await db.$queryRaw<VintageRow[]>`
+    SELECT id, product_id, status, links_to FROM wine_vintages WHERE id = ${id}`)[0]
+  const picked = await readVintage(v)
+  if (!picked) throw deny(`unknown vintageId ${v}`)
+  let vintage = picked
+  if (picked.links_to) {
+    const eff = (await resolveEffectiveIds('wine_vintages', [picked.id], db)).get(picked.id)!
+    const survivor = await readVintage(eff)
+    if (!survivor) throw deny(`vintage ${v} resolves to a missing ${eff}`)
+    vintage = survivor
+  }
   if (!LINKABLE_STATUSES.includes(vintage.status)) throw deny(`vintage is ${vintage.status}`)
-  return { productId: product.id, vintageId: vintage.id }
+  // The PICKED year and its survivor must both be years of the picked wine's
+  // merge family (a year alias pointing across wines, made by hand, must not
+  // turn an unrelated pair into a valid one).
+  const parents = [...new Set([picked.product_id, vintage.product_id])].filter(id => id !== product!.id)
+  if (parents.length) {
+    const family = await resolveEffectiveIds('wine_products', parents, db)
+    if (parents.some(id => family.get(id) !== product!.id)) throw deny('vintage belongs to a different wine')
+  }
+  // The stored pair is the year's RAW parent with the year: storage-valid by
+  // the composite key (normally the effective wine itself).
+  return { productId: vintage.product_id, vintageId: vintage.id }
 }
 
 // `archived` is deliberately linkable: a discontinued entry keeps working for
@@ -722,6 +779,9 @@ export async function purgeProduct(tx: Prisma.TransactionClient, productId: stri
 }
 
 async function purgeReferences(tx: Prisma.TransactionClient, productId: string | null, vintageIds: string[]): Promise<void> {
+  // The staff purge (phase 3's checking tool): under the gate, a staff change.
+  assertCatalogGate(tx, 'purge')
+  await markOrigin(tx, 'staff')
   const { CRAVING_FROM, SAVE_MOMENT, cravingHiddenSql, lockCravings, maturedSavesToCravings } = await import('@/lib/cravings')
   const { bumpLineupRevision } = await import('@/lib/occurrences')
   const { withSessionLocks } = await import('@/lib/sessionMutation')
@@ -803,8 +863,9 @@ async function purgeReferences(tx: Prisma.TransactionClient, productId: string |
 // (its product row is new); a purge locks its product row (its DELETE does) and
 // writes no other doc. Phase 3's writers (rename, region, lead, merge, unmerge)
 // follow it too, and also take the SHARED catalog-search advisory lock as the
-// FIRST statement of their transaction (the rebuild takes the exclusive one):
-// `CATALOG_SEARCH_LOCK`. Mints take no advisory lock: a mint only INSERTS a new
+// first statement after the catalogue gate (lib/catalogLock.ts: always first;
+// the rebuild, which takes the exclusive search lock, takes no gate):
+// `CATALOG_SEARCH_LOCK`. Mints take no search advisory lock: a mint only INSERTS a new
 // key, which a rebuild either sees committed (the same doc) or not at all.
 export const CATALOG_SEARCH_LOCK = 'verre:catalog-search'
 
@@ -828,6 +889,7 @@ export async function lockForSearchDoc(
   tx: Prisma.TransactionClient,
   producers: string[], products: string[], changing: string[] = [],
 ): Promise<void> {
+  assertCatalogGate(tx, 'lockForSearchDoc')
   const seeds = [...new Set([...producers, ...changing])]
   const chain = async () => (await tx.$queryRaw<{ id: string }[]>`
     WITH RECURSIVE walk(id, links_to, depth, path) AS (

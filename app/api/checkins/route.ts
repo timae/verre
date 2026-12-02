@@ -21,6 +21,8 @@ import { isClientOccurrenceId } from '@/lib/occurrences'
 import { prepareLink, applyLink, linkRequired, type AppliedLink } from '@/lib/catalogLink'
 import { linkableLink, loadEntries, entryKey } from '@/lib/catalogEntries'
 import { readDefaults } from '@/lib/momentDefaults'
+import { takeCatalogGate, CatalogGateBusy, catalogGateBusy } from '@/lib/catalogLock'
+import { postShownSql } from '@/lib/postPrivacy'
 
 // Inlined S3 copy — adding a third named export to lib/s3.ts trips a Next
 // 15.5 / webpack 5.98 bundling bug (see lib/accountDelete.ts for the same
@@ -161,7 +163,12 @@ export async function POST(req: NextRequest) {
   }
 
   let imageUrl: string | null = null
-  let sourceLink: { productId: string; vintageId: string | null } | null = null
+  // "had a sip": the authorised source bottle (its link is decided in the
+  // transaction, from its CURRENT pair) and the photo to copy.
+  let sourceWineId: string | null = null
+  let sourceImageUrl: string | null = null
+  const COPY_ERROR = 'This check-in cannot be copied right now.'
+  const bodyHasLink = body.productId !== undefined || body.vintageId !== undefined || body.create !== undefined
   if (Number.isInteger(copyFromCheckinId) && copyFromCheckinId > 0 && copyFromCheckinId <= 2_147_483_647) {
     // "had a sip" flow: resolve the source server-side, verify the caller
     // is allowed to copy it, then clone the bytes. The client never gets
@@ -183,7 +190,6 @@ export async function POST(req: NextRequest) {
     // All negative branches collapse to a single generic 400 message so
     // the endpoint can't be used to enumerate per-id existence /
     // ownership / follow-state.
-    const COPY_ERROR = 'This check-in cannot be copied right now.'
     const source = await prisma.feedItem.findUnique({
       where: { id: copyFromCheckinId },
       select: {
@@ -191,7 +197,7 @@ export async function POST(req: NextRequest) {
         kind: true,
         rating: {
           select: {
-            wine: { select: { imageUrl: true, productId: true, vintageId: true } },
+            wine: { select: { id: true, imageUrl: true, productId: true, vintageId: true } },
             images: { select: { imageUrl: true }, orderBy: { sortOrder: 'asc' }, take: 1 },
           },
         },
@@ -218,22 +224,20 @@ export async function POST(req: NextRequest) {
     // 🔒 The copy is the SAME wine: it takes the source's link server-side
     // (merges followed, a vintage moved to the survivor's year), never the
     // body's. A source with nothing linkable left (purged, rejected) needs a
-    // link in the body like any check-in.
-    sourceLink = await linkableLink(source.rating.wine)
-    // Nothing linkable left on the source and no link in the body: refused
-    // BEFORE the photo is copied (review r1: a copy then a reclaim per try).
-    if (!sourceLink && body.productId === undefined && body.vintageId === undefined && body.create === undefined) {
-      return linkRequired()
-    }
+    // link in the body like any check-in. The TRANSACTION decides, from the
+    // source's CURRENT pair read under the catalogue gate (a delivery may have
+    // moved or merged it meanwhile).
+    sourceWineId = source.rating.wine.id
+    // One early answer: nothing linkable in this read and no link in the body
+    // → the picker at once, BEFORE the photo is copied (review r1: a copy then
+    // a reclaim per try). Named: a delivery that makes the source linkable
+    // after this read is not seen (the answer is the picker; the user picks).
+    if (!bodyHasLink && !(await linkableLink(source.rating.wine))) return linkRequired()
     // Source image priority: the rating's first attached image if present
     // (the user's tasting photo), else the wine's canonical bottle shot.
-    const sourceImageUrl = source.rating.images[0]?.imageUrl || source.rating.wine.imageUrl
     // `copyPhoto: false`: the sipper replaced or removed the photo (theirs
     // follows through the PATCH); the wine is still the source's.
-    if (sourceImageUrl && copyPhoto !== false) {
-      imageUrl = await copyImageFromCheckin(sourceImageUrl)
-      if (!imageUrl) return NextResponse.json({ error: COPY_ERROR }, { status: 400 })
-    }
+    if (copyPhoto !== false) sourceImageUrl = source.rating.images[0]?.imageUrl || source.rating.wine.imageUrl || null
   }
 
   // Build the new-model writes. Path B per rewire.md §5: fresh wine +
@@ -247,14 +251,16 @@ export async function POST(req: NextRequest) {
   //     "had a sip" copyFromCheckinId id-equality story is preserved.
   //   - ratings.id: autoincrement.
   const wineId = occurrenceId
-  const linkReq = sourceLink
-    ? { kind: 'pick' as const, ...sourceLink, abv: null }
-    : await prepareLink(req, body, { userId, identityId: `u:${userId}`, pickRate: false, required: true })
-  if (linkReq instanceof NextResponse) {
-    if (imageUrl) reclaimImage(imageUrl)
-    return linkReq
-  }
-  if (linkReq.kind === 'none') return linkRequired()
+  // The body's own link, prepared BEFORE the photo is copied. Without a source
+  // it is required and a refusal answers now. Beside a source it is the
+  // fallback, used only when the transaction finds the source's CURRENT pair
+  // not linkable (the client's retry after a link-required answer carries one;
+  // unprepared, that retry would loop), so its refusal waits for that decision:
+  // a valid source wins over an invalid fallback.
+  const bodyLink = sourceWineId === null || bodyHasLink
+    ? await prepareLink(req, body, { userId, identityId: `u:${userId}`, pickRate: false, required: sourceWineId === null })
+    : null
+  if (sourceWineId === null && bodyLink instanceof NextResponse) return bodyLink
   const scrubNotes = scrub(notes) || null
   const scrubVenue = scrub(venueName) || null
   const scrubCity = scrub(city) || null
@@ -281,11 +287,21 @@ export async function POST(req: NextRequest) {
   // (its stored envelope, 200); anyone else's, or a session bottle → 409.
   const EXISTS = Symbol('exists')
   const BAD_LINK = 'BAD_LINK'
+  const NO_LINK = Symbol('no-link')
   let ratingFlavors: Record<string, number> = {}
   let mintTx: Prisma.TransactionClient | null = null
+  // The photo last, right before the transaction: every failure after the
+  // copy goes through the catch below, which reclaims it.
+  if (sourceImageUrl) {
+    imageUrl = await copyImageFromCheckin(sourceImageUrl)
+    if (!imageUrl) return NextResponse.json({ error: COPY_ERROR }, { status: 400 })
+  }
   try {
     await prisma.$transaction(async (tx) => {
     mintTx = tx
+    // The catalogue gate, the FIRST lock (lib/catalogLock.ts): a delivery
+    // batch never interleaves with this link, mint or copy.
+    await takeCatalogGate(tx)
     // Pull the user's display name INSIDE the txn so a concurrent account-
     // deletion can't slip between the lookup and the rating insert (which
     // would leave a successful S3 upload orphan with no reclaim path).
@@ -299,9 +315,35 @@ export async function POST(req: NextRequest) {
     // 1. The catalogue link: a create mints here (its review items with it;
     //    rolled back if anything below fails, so a retried or refused check-in
     //    leaves no stray entry), then the entry is read for the snapshot.
-    let applied: AppliedLink
-    try { applied = await applyLink(tx, linkReq, userId) }
-    catch (err) { if (err instanceof CatalogValidationError) throw Object.assign(new Error(err.message), { code: BAD_LINK }); throw err }
+    //    "had a sip": the source bottle's CURRENT pair, read under the gate,
+    //    made linkable (merges followed); nothing linkable left → the body's
+    //    link, else the picker (link-required).
+    //    (A copied pair the strict pick refuses, e.g. a retired lead, is not
+    //    linkable either: the same explicit-link path.)
+    let applied: AppliedLink | null = null
+    if (sourceWineId) {
+      // Through the authorised POST, still shown to the caller and its author
+      // still followed (Codex r2: hidden while this waited, the copy must not
+      // take a link it never saw); gone or hidden → the copy refusal.
+      const cur = (await tx.$queryRaw<{ product_id: string | null; vintage_id: string | null }[]>`
+        SELECT w.product_id, w.vintage_id
+          FROM feed_items fi JOIN ratings r ON r.id = fi.rating_id JOIN wines w ON w.id = r.wine_id
+         WHERE fi.id = ${copyFromCheckinId} AND fi.kind = 'standalone' AND w.id = ${sourceWineId}
+           AND ${postShownSql(userId, 'fi')}
+           AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ${userId} AND f.following_id = fi.user_id)`)[0]
+      if (!cur) throw NextResponse.json({ error: COPY_ERROR }, { status: 400 })
+      const l = await linkableLink({ productId: cur.product_id, vintageId: cur.vintage_id }, tx)
+      if (l) {
+        try { applied = await applyLink(tx, { kind: 'pick', productId: l.productId, vintageId: l.vintageId, abv: null }, userId) }
+        catch (err) { if (!(err instanceof CatalogValidationError)) throw err }
+      }
+    }
+    if (!applied) {
+      if (bodyLink instanceof NextResponse) throw bodyLink
+      if (!bodyLink || bodyLink.kind === 'none') throw NO_LINK
+      try { applied = await applyLink(tx, bodyLink, userId) }
+      catch (err) { if (err instanceof CatalogValidationError) throw Object.assign(new Error(err.message), { code: BAD_LINK }); throw err }
+    }
     // Server-side flavour normalisation (§6g gate + §5 zero-fill —
     // gateAndFillFlavors): only structure keys for this bottle's KIND may land
     // (Bubbles from the entry's `sparkling`), filled-or-empty by construction.
@@ -375,7 +417,8 @@ export async function POST(req: NextRequest) {
     //    was stored and never writes them again (review r1: a late duplicate
     //    would re-add tags the owner removed since).
     await writeTags(tx, fi.id, userId, taggedUserIds)
-    })
+    // 10 s like the session contract: the gate may take up to 3 s of it.
+    }, { timeout: 10_000 })
     // A create's new search words, after the COMMIT (lib/catalogWrite.ts).
     void publishSearchWords(mintTx)
   } catch (err) {
@@ -392,6 +435,10 @@ export async function POST(req: NextRequest) {
     // category_styles, Prisma connection blip, etc.) leaves the same
     // orphan bytes with no recovery if we don't reclaim here.
     if (imageUrl) reclaimImage(imageUrl)
+    if (err instanceof CatalogGateBusy) return catalogGateBusy()
+    if (err === NO_LINK) return linkRequired()
+    // The fallback's own refusal, reached because the source was not linkable.
+    if (err instanceof NextResponse) return err
     if (err === USER_MISSING) {
       return NextResponse.json({ error: 'user not found' }, { status: 401 })
     }

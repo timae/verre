@@ -22,6 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { NextRequest } from 'next/server'
 import { nanoid } from 'nanoid'
 import { prisma } from '../../lib/prisma.ts'
+import { gatedTx } from './lib/gatedTx.mts'
 import { redis, k, scanKeys } from '../../lib/redis.ts'
 import type { SessionMeta, WineMeta } from '../../lib/session.ts'
 
@@ -574,7 +575,7 @@ async function oldMirror() {
   const H = await mkUser('Host Old')
   const s = await promotedMoment(H)
   // The bottle's grape, region and origin come from its entry since step 4.
-  const product = await prisma.$transaction(async (tx) => {
+  const product = await gatedTx(prisma, async (tx) => {
     const p = await createProducer({ name: `${TAG} Old Producer` }, H.id, tx)
     const pr = await createProduct({ name: `${TAG} Old Wine`, producerId: p.id, colour: 'red', grapes: ['Pinot Noir'], region: 'Burgundy', country: 'FR' }, H.id, [], tx)
     const v = await createVintage(pr.id, 2019, H.id, null, tx)
@@ -988,11 +989,11 @@ async function review1() {
     const bottle = { id: taken, name: 'Raced Bottle', producer: '', vintage: '', grape: '', type: 'red', image: '', imageUrl: '' }
     const ctxOf = (fence: unknown) => ({ code: vm.code, row: { id: vrow.id }, fence, after: { reclaim: [] as string[], dropKeys: [] as string[] } }) as never
     let noLease: unknown = null
-    await prisma.$transaction(tx => copyCachedLineup(tx, ctxOf(null), vrow.id, { clean: [bottle], renames: new Map() })).catch(e => { noLease = e })
+    await gatedTx(prisma, tx => copyCachedLineup(tx, ctxOf(null), vrow.id, { clean: [bottle], renames: new Map() })).catch(e => { noLease = e })
     check('(14l) without a lease, a copy that lost the race asks for the lock (ContractNeedsLease)', noLease instanceof ContractNeedsLease, String(noLease))
     const token = (await acquireSessionLock(vm.code))!
     const ctx = ctxOf(makeFence(vm.code, token)) as { after: { dropKeys: string[] } }
-    try { await prisma.$transaction(tx => copyCachedLineup(tx, ctx as never, vrow.id, { clean: [bottle], renames: new Map() })) }
+    try { await gatedTx(prisma, tx => copyCachedLineup(tx, ctx as never, vrow.id, { clean: [bottle], renames: new Map() })) }
     finally { await releaseSessionLock(vm.code, token) }
     const landed = (await recordRows(vm.code)).find(r => r.name === 'Raced Bottle')
     check('(14l) with the lease it lands under a fresh id, the taken row untouched', !!landed && landed.id !== taken && (await winesById(taken))[0]?.name === 'Taken meanwhile', (await recordRows(vm.code)).map(r => [r.id, r.name]))

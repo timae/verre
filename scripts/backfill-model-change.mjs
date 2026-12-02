@@ -33,6 +33,7 @@
 // error, 2 = usage.
 import { argValue, boundTransaction, checkApplyTarget, errText, targetFromEnv } from './lib/operatorGuard.mjs'
 import { expandMigrationIdentity, readBackfillSteps } from './lib/modelChangeBackfill.mjs'
+import { takeCatalogGate } from '../lib/catalogLock.ts'
 
 const SCRIPT = 'backfill-model-change'
 const args = process.argv.slice(2)
@@ -55,6 +56,9 @@ let refused = null
 try {
   await prisma.$transaction(async (tx) => {
     Object.assign(out, await boundTransaction(tx, { apply, expectDb }))
+    // The catalogue gate first (lib/catalogLock.ts), in both modes: the dry
+    // run writes its steps too, then rolls back.
+    await takeCatalogGate(tx)
     const rec = await tx.$queryRawUnsafe(
       `SELECT checksum FROM _prisma_migrations WHERE migration_name = $1 AND finished_at IS NOT NULL AND rolled_back_at IS NULL`, migration.name)
     if (rec.length !== 1) throw Object.assign(new Error(`${migration.name} is not applied on this database`), { refused: true })

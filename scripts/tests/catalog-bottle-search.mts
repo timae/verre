@@ -25,6 +25,7 @@ import {
 import { MERGE_DEPTH_CAP } from '../../lib/catalogEntries.ts'
 import { answerCatalogSearch } from '../../lib/catalogSearchAnswer.ts'
 import { prisma as app } from '../../lib/prisma.ts'
+import { gatedTx } from './lib/gatedTx.mts'
 import type { Prisma } from '@prisma/client'
 type Tx = Prisma.TransactionClient
 // EXPLAIN (FORMAT JSON) nodes.
@@ -80,7 +81,7 @@ async function cleanup() {
 // transaction owners do.
 async function mint(producer: string, name: string, opts: { region?: string; vintages?: [number, string][] } = {}): Promise<string> {
   let tx0: Tx | null = null
-  const id = await app.$transaction(async (tx) => {
+  const id = await gatedTx(app, async (tx) => {
     tx0 = tx
     let pid = producers.get(producer)
     if (!pid) { pid = (await createProducer({ name: producer, website: MARK }, null, tx)).id; producers.set(producer, pid) }
@@ -102,7 +103,7 @@ const bottles = (q: string, limit = 20) => searchBottles(q, { limit })
 // Raw seeds (no writer), docs by the rebuild, as after a catalogue load.
 async function seed(prefix: string, n: number, opts: { name: (g: number) => string; producer?: (g: number) => string; region?: (g: number) => string | null; status?: (g: number) => string; scope?: (g: number) => string }) {
   const rows = Array.from({ length: n }, (_, k) => k + 1)
-  await app.$transaction(async (tx) => {
+  await gatedTx(app, async (tx) => {
     for (let i = 0; i < rows.length; i += 500) {
       const chunk = rows.slice(i, i + 500)
       await tx.$executeRawUnsafe(`INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at)
@@ -118,7 +119,7 @@ async function seed(prefix: string, n: number, opts: { name: (g: number) => stri
   }, { timeout: 120_000 })
 }
 async function rebuild() {
-  await app.$transaction(tx => rebuildCatalogSearch(tx), { timeout: 120_000 })
+  await gatedTx(app, tx => rebuildCatalogSearch(tx), { timeout: 120_000 })
   await db.$executeRawUnsafe('ANALYZE catalog_search_docs, catalog_search_producer_docs, catalog_search_words')
 }
 
@@ -436,11 +437,11 @@ async function main() {
   const kalmusBrut = await mint('Sauer', 'Kalmus Brut')
   const kalmusTomb = await mint('Sauer', 'Kalmus Bruut')
   const kalmusArch = await mint('Sauer', 'Kalmus Classic')
-  const glimmerSurvivor = (await app.$transaction(tx => createProducer({ name: 'Glimmer Estate Main', website: MARK }, null, tx))).id
-  const glimmerAlias = (await app.$transaction(tx => createProducer({ name: 'Glimmerhof', website: MARK }, null, tx))).id
+  const glimmerSurvivor = (await gatedTx(app, tx => createProducer({ name: 'Glimmer Estate Main', website: MARK }, null, tx))).id
+  const glimmerAlias = (await gatedTx(app, tx => createProducer({ name: 'Glimmerhof', website: MARK }, null, tx))).id
   // The merges, as a phase-3 writer would: the row rule, the source rows, then
   // the affected docs re-indexed (lib/CLAUDE.md § phase 3 rule).
-  await app.$transaction(async (tx) => {
+  await gatedTx(app, async (tx) => {
     const alder = producers.get('Alder Hof')!, birch = producers.get('Birch Hof')!
     await lockForSearchDoc(tx, [alder, birch, producers.get('Ulme Kellerei')!, producers.get('Tannberg')!, producers.get('Sauer')!, glimmerAlias, glimmerSurvivor],
       [alderReserve, birchSelection, ...ulme, ulmeSurvivor, tann, tannSurvivor, secret, open, kalmusTomb, kalmusArch], [alder, glimmerAlias])
@@ -500,7 +501,7 @@ async function main() {
   console.log('\n§ 6 — the writers keep the docs current')
   let inTx: number | null = null
   let txOf: Tx | null = null
-  const fresh = await app.$transaction(async (tx) => {
+  const fresh = await gatedTx(app, async (tx) => {
     txOf = tx
     const pid = (await createProducer({ name: 'Zwielicht Weinhaus', website: MARK }, null, tx)).id
     producers.set('Zwielicht Weinhaus', pid)
@@ -514,7 +515,7 @@ async function main() {
   await publishSearchWords(txOf)
   ok((await db.$queryRawUnsafe<unknown[]>(`SELECT 1 FROM catalog_search_words WHERE word = 'morgenrot'`)).length === 1, '… its new words published after it (publishSearchWords)')
   let rolled: Tx | null = null
-  await app.$transaction(async (tx) => {
+  await gatedTx(app, async (tx) => {
     rolled = tx
     const pid = (await createProducer({ name: 'Abendgrau Kellerei', website: MARK }, null, tx)).id
     await createProduct({ name: 'Nachtblau', producerId: pid }, null, [], tx)
@@ -544,7 +545,7 @@ async function main() {
   {
     await db.$executeRawUnsafe(`DELETE FROM catalog_search_words WHERE word = 'zzschwebend'`)
     const held = gate(), started = gate()
-    const holder = app.$transaction(async (tx) => {
+    const holder = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`INSERT INTO catalog_search_words (word, ndoc) VALUES ('zzschwebend', 1)`)
       started.open(); await held.wait()
     }, { timeout: 20_000 })
@@ -560,7 +561,7 @@ async function main() {
   // during one it gives up after the lock timeout instead of interleaving.
   {
     const held = gate(), started = gate()
-    const reb = app.$transaction(async (tx) => {
+    const reb = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext('${CATALOG_SEARCH_LOCK}'))`)
       started.open(); await held.wait()
     }, { timeout: 20_000 })
@@ -576,7 +577,7 @@ async function main() {
   // words reach the INSERT's conflict path): a row held elsewhere never stalls it.
   {
     const held = gate(), started = gate()
-    const lockHolder = app.$transaction(async (tx) => {
+    const lockHolder = gatedTx(app, async (tx) => {
       await tx.$queryRawUnsafe(`SELECT word FROM catalog_search_words WHERE word = 'pichler' FOR UPDATE`)
       started.open(); await held.wait()
     }, { timeout: 20_000 })
@@ -593,13 +594,13 @@ async function main() {
   // mint takes the user row before the producer row).
   {
     const [u] = await db.$queryRawUnsafe<{ id: number }[]>(`INSERT INTO users (name, email) VALUES ('B7 Gone', $1) RETURNING id`, `b7gone-${Date.now()}@local.test`)
-    const pid = (await app.$transaction(tx => createProducer({ name: 'Ulmenhof Gone', website: MARK }, u.id, tx))).id
+    const pid = (await gatedTx(app, tx => createProducer({ name: 'Ulmenhof Gone', website: MARK }, u.id, tx))).id
     const blocker = gate(), blocking = gate()
     // A table lock pauses the mint at its product INSERT, after its first locks.
-    const hold = app.$transaction(async (tx) => { await tx.$executeRawUnsafe('LOCK TABLE wine_products IN SHARE MODE'); blocking.open(); await blocker.wait() }, { timeout: 30_000 })
+    const hold = gatedTx(app, async (tx) => { await tx.$executeRawUnsafe('LOCK TABLE wine_products IN SHARE MODE'); blocking.open(); await blocker.wait() }, { timeout: 30_000 })
     await blocking.wait()
     let mintErr: unknown = null, delErr: unknown = null
-    const mintP = app.$transaction(tx => createProduct({ name: 'Ulmenwein', producerId: pid }, u.id, [], tx), { timeout: 30_000 }).catch(e => { mintErr = e })
+    const mintP = gatedTx(app, tx => createProduct({ name: 'Ulmenwein', producerId: pid }, u.id, [], tx), { timeout: 30_000 }).catch(e => { mintErr = e })
     await sleep(300)
     const delP = db.$executeRawUnsafe(`DELETE FROM users WHERE id = $1`, u.id).catch(e => { delErr = e })
     await sleep(300)
@@ -612,14 +613,14 @@ async function main() {
   // A purge deletes the doc.
   const purged = await mint('Zwielicht Weinhaus', 'Vergessen')
   const { purgeProduct } = await import('../../lib/catalogWrite.ts')
-  await app.$transaction(tx => purgeProduct(tx, purged), { timeout: 30_000 })
+  await gatedTx(app, tx => purgeProduct(tx, purged), { timeout: 30_000 })
   eq((await db.$queryRawUnsafe<unknown[]>(`SELECT 1 FROM catalog_search_docs WHERE product_id = $1`, purged)).length, 0, 'a purged product\'s doc is gone')
 
   console.log('\n§ 6b — rebuild ≡ the incremental state (docs only)')
   await db.$executeRawUnsafe(`DELETE FROM catalog_search_docs WHERE product_id LIKE 'b7sstale%'`)
   // The tombstones above were written raw and only the Alder / Birch docs
   // re-indexed (the rest keep their own words: a product merge changes no doc).
-  const driftOf = () => app.$transaction(async (tx) => { throw Object.assign(new Error('rollback'), { d: await catalogSearchDrift(tx) }) }, { timeout: 120_000 })
+  const driftOf = () => gatedTx(app, async (tx) => { throw Object.assign(new Error('rollback'), { d: await catalogSearchDrift(tx) }) }, { timeout: 120_000 })
     .catch((e: { d?: Drift }) => { if (!e.d) throw e; return e.d })
   const drift = await driftOf()
   eq([drift.missingDocs, drift.differentDocs, drift.staleDocs, drift.missingProducerDocs, drift.differentProducerDocs, drift.staleProducerDocs],
@@ -656,24 +657,24 @@ async function main() {
   }
   const wordsOf = async (id: string) => (await db.$queryRawUnsafe<{ w: string[] }[]>(`SELECT producer_words AS w FROM catalog_search_docs WHERE product_id = $1`, id))[0]?.w
   for (const order of ['rename first', 'mint first'] as const) {
-    const pid = (await app.$transaction(tx => createProducer({ name: `Ahorn ${order === 'rename first' ? 'Eins' : 'Zwei'}`, website: MARK }, null, tx))).id
+    const pid = (await gatedTx(app, tx => createProducer({ name: `Ahorn ${order === 'rename first' ? 'Eins' : 'Zwei'}`, website: MARK }, null, tx))).id
     const held = gate(), started = gate()
     let minted = ''
     let err: unknown = null
     if (order === 'rename first') {
-      const a = app.$transaction(tx => renameProducer(tx, pid, 'Eiche Neu', async () => { started.open(); await held.wait() }), { timeout: 20_000 })
+      const a = gatedTx(app, tx => renameProducer(tx, pid, 'Eiche Neu', async () => { started.open(); await held.wait() }), { timeout: 20_000 })
       await started.wait()
       let bDone = false
-      const b = app.$transaction(tx => createProduct({ name: 'Linde', producerId: pid }, null, [], tx), { timeout: 20_000 }).then(x => { bDone = true; minted = x.id })
+      const b = gatedTx(app, tx => createProduct({ name: 'Linde', producerId: pid }, null, [], tx), { timeout: 20_000 }).then(x => { bDone = true; minted = x.id })
       await sleep(400)
       ok(!bDone, 'rename first: the mint WAITS on the renamed producer (FOR SHARE vs FOR UPDATE)')
       held.open()
       await Promise.all([a, b]).catch(e => { err = e })
     } else {
-      const b = app.$transaction(async (tx) => { const x = await createProduct({ name: 'Linde', producerId: pid }, null, [], tx); minted = x.id; started.open(); await held.wait() }, { timeout: 20_000 })
+      const b = gatedTx(app, async (tx) => { const x = await createProduct({ name: 'Linde', producerId: pid }, null, [], tx); minted = x.id; started.open(); await held.wait() }, { timeout: 20_000 })
       await started.wait()
       let aDone = false
-      const a = app.$transaction(tx => renameProducer(tx, pid, 'Eiche Neu'), { timeout: 20_000 }).then(() => { aDone = true })
+      const a = gatedTx(app, tx => renameProducer(tx, pid, 'Eiche Neu'), { timeout: 20_000 }).then(() => { aDone = true })
       await sleep(400)
       ok(!aDone, 'mint first: the rename WAITS on the mint\'s FOR SHARE')
       held.open()
@@ -687,10 +688,10 @@ async function main() {
   // the foreign key's KEY SHARE does not wait for): the UPDATE first, then its
   // products listed and re-indexed, all before the mint could commit.
   {
-    const pid = (await app.$transaction(tx => createProducer({ name: 'Ahorn Drei', website: MARK }, null, tx))).id
+    const pid = (await gatedTx(app, tx => createProducer({ name: 'Ahorn Drei', website: MARK }, null, tx))).id
     const held = gate(), started = gate()
     let minted = ''
-    const a = app.$transaction(async (tx) => {
+    const a = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`UPDATE producers SET name = 'Eiche Neu' WHERE id = $1`, pid)
       const prods = (await tx.$queryRawUnsafe<{ product_id: string }[]>(`SELECT product_id FROM product_producers WHERE producer_id = $1 AND role = 'lead'`, pid)).map(x => x.product_id)
       for (const id of prods) await indexProduct(tx, id)
@@ -698,7 +699,7 @@ async function main() {
       started.open(); await held.wait()
     }, { timeout: 20_000 })
     await started.wait()
-    const b = app.$transaction(tx => createProduct({ name: 'Linde', producerId: pid }, null, [], tx), { timeout: 20_000 }).then(x => { minted = x.id })
+    const b = gatedTx(app, tx => createProduct({ name: 'Linde', producerId: pid }, null, [], tx), { timeout: 20_000 }).then(x => { minted = x.id })
     await sleep(400)
     held.open()
     await Promise.all([a, b])
@@ -710,14 +711,14 @@ async function main() {
   {
     await db.$executeRawUnsafe(`INSERT INTO producers (id, name, status, curator_locked, created_at, updated_at) VALUES ('b7slocka', 'Lock A', 'confirmed', '{}', now(), now()), ('b7slockb', 'Lock B', 'confirmed', '{}', now(), now()) ON CONFLICT DO NOTHING`)
     const held = gate(), started = gate()
-    const merge = app.$transaction(async (tx) => {
+    const merge = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`SELECT id FROM producers WHERE id = 'b7slockb' FOR UPDATE`)
       await tx.$executeRawUnsafe(`UPDATE producers SET status = 'linked', links_to = 'b7slocka' WHERE id = 'b7slockb'`)
       started.open(); await held.wait()
     }, { timeout: 20_000 })
     await started.wait()
     let outcome = ''
-    const rename = app.$transaction(tx => lockForSearchDoc(tx, ['b7slockb'], [], ['b7slockb']), { timeout: 20_000 })
+    const rename = gatedTx(app, tx => lockForSearchDoc(tx, ['b7slockb'], [], ['b7slockb']), { timeout: 20_000 })
       .then(() => { outcome = 'locked out of order' }, (e: unknown) => { outcome = e instanceof SearchLockRetry ? 'retry' : `error ${(e as Error).message}` })
     await sleep(300)
     held.open()
@@ -733,14 +734,14 @@ async function main() {
     await db.$executeRawUnsafe(`INSERT INTO producers (id, name, status, links_to, curator_locked, created_at, updated_at) VALUES
       ('b7slk1', 'Lock 1', 'linked', 'b7slk5', '{}', now(), now()) ON CONFLICT DO NOTHING`)
     const held = gate(), started = gate()
-    const remerge = app.$transaction(async (tx) => {
+    const remerge = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`SELECT id FROM producers WHERE id = 'b7slk1' FOR UPDATE`)
       await tx.$executeRawUnsafe(`UPDATE producers SET links_to = 'b7slk3' WHERE id = 'b7slk1'`)
       started.open(); await held.wait()
     }, { timeout: 20_000 })
     await started.wait()
     let outcome = ''
-    const writer = app.$transaction(tx => lockForSearchDoc(tx, ['b7slk1'], []), { timeout: 20_000 })
+    const writer = gatedTx(app, tx => lockForSearchDoc(tx, ['b7slk1'], []), { timeout: 20_000 })
       .then(() => { outcome = 'locked out of order' }, (e: unknown) => { outcome = e instanceof SearchLockRetry ? 'retry' : `error ${(e as Error).message}` })
     await sleep(300)
     held.open()
@@ -749,8 +750,8 @@ async function main() {
     await db.$executeRawUnsafe(`UPDATE producers SET status = 'confirmed', links_to = NULL WHERE id = 'b7slk1'`)
   }
   for (const order of ['product edit first', 'producer rename first'] as const) {
-    const pid = (await app.$transaction(tx => createProducer({ name: `Kastanie ${order.length}`, website: MARK }, null, tx))).id
-    const xid = (await app.$transaction(tx => createProduct({ name: 'Alt Name', producerId: pid }, null, [], tx))).id
+    const pid = (await gatedTx(app, tx => createProducer({ name: `Kastanie ${order.length}`, website: MARK }, null, tx))).id
+    const xid = (await gatedTx(app, tx => createProduct({ name: 'Alt Name', producerId: pid }, null, [], tx))).id
     const editProduct = (tx: Tx, between?: () => Promise<void>) => (async () => {
       await lockForSearchDoc(tx, [pid], [xid])
       await tx.$executeRawUnsafe(`UPDATE wine_products SET name = 'Neu Name' WHERE id = $1`, xid)
@@ -760,12 +761,12 @@ async function main() {
     const held = gate(), started = gate()
     let err: unknown = null
     const first = order === 'product edit first'
-      ? app.$transaction(tx => editProduct(tx, async () => { started.open(); await held.wait() }), { timeout: 20_000 })
-      : app.$transaction(tx => renameProducer(tx, pid, 'Buche Neu', async () => { started.open(); await held.wait() }), { timeout: 20_000 })
+      ? gatedTx(app, tx => editProduct(tx, async () => { started.open(); await held.wait() }), { timeout: 20_000 })
+      : gatedTx(app, tx => renameProducer(tx, pid, 'Buche Neu', async () => { started.open(); await held.wait() }), { timeout: 20_000 })
     await started.wait()
     const second = order === 'product edit first'
-      ? app.$transaction(tx => renameProducer(tx, pid, 'Buche Neu'), { timeout: 20_000 })
-      : app.$transaction(tx => editProduct(tx), { timeout: 20_000 })
+      ? gatedTx(app, tx => renameProducer(tx, pid, 'Buche Neu'), { timeout: 20_000 })
+      : gatedTx(app, tx => editProduct(tx), { timeout: 20_000 })
     await sleep(300)
     held.open()
     await Promise.all([first, second]).catch(e => { err = e })
@@ -778,14 +779,14 @@ async function main() {
   {
     const pid = producers.get('Testard')!
     const held = gate(), started = gate()
-    const curator = app.$transaction(async (tx) => {
+    const curator = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock_shared(hashtext('${CATALOG_SEARCH_LOCK}'))`)
       await lockForSearchDoc(tx, [pid], [], [pid])
       started.open(); await held.wait()
     }, { timeout: 30_000 })
     await started.wait()
-    const reb = app.$transaction(tx => rebuildCatalogSearch(tx), { timeout: 60_000 })
-    const imp = app.$transaction(async (tx) => {
+    const reb = gatedTx(app, tx => rebuildCatalogSearch(tx), { timeout: 60_000 })
+    const imp = gatedTx(app, async (tx) => {
       await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext('${CATALOG_SEARCH_LOCK}'))`)
       await tx.$queryRawUnsafe(`SELECT id FROM producers WHERE id = $1 FOR UPDATE`, pid)
     }, { timeout: 60_000 })
@@ -797,7 +798,7 @@ async function main() {
   // A rebuild in progress never blocks a search.
   {
     const held = gate(), started = gate()
-    const reb = app.$transaction(async (tx) => { await rebuildCatalogSearch(tx); started.open(); await held.wait() }, { timeout: 60_000 })
+    const reb = gatedTx(app, async (tx) => { await rebuildCatalogSearch(tx); started.open(); await held.wait() }, { timeout: 60_000 })
     await started.wait()
     const t0 = performance.now()
     const during = await bottles('pichler kellerberg')

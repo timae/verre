@@ -5,7 +5,8 @@ import { S3Client, DeleteObjectCommand } from '@aws-sdk/client-s3'
 import { resolveUser } from '@/lib/resolveUser'
 import { k, lifespanTTL, scanKeys } from '@/lib/redis'
 import { genCode, sessionMetaToColumns, type SessionMeta } from '@/lib/session'
-import { withSessionMutation, ContractBusy, LockLost, type MutationCtx } from '@/lib/sessionMutation'
+import { withSessionMutation, ContractBusy, ContractCatalogBusy, LockLost, type MutationCtx } from '@/lib/sessionMutation'
+import { catalogGateBusy } from '@/lib/catalogLock'
 import { applySessionFields } from '@/lib/sessionFields'
 import { validateDisplayName } from '@verre/core'
 import { checkRate, getClientIp, formatWait } from '@/lib/rateLimit'
@@ -231,6 +232,12 @@ export async function POST(req: NextRequest) {
       })
       if (!code) console.warn(`[session] code candidate taken (attempt ${attempt})`)
     } catch (err) {
+      // A delivery holds the catalogue gate: not a taken code, so no next
+      // candidate (each would wait again): 503 now.
+      if (err instanceof ContractCatalogBusy) {
+        if (coverPhotoUrl) reclaimImage(coverPhotoUrl).catch(() => {})
+        return catalogGateBusy()
+      }
       if (err instanceof ContractBusy || err instanceof LockLost) continue
       console.error('[session] create failed', err)
       if (coverPhotoUrl) reclaimImage(coverPhotoUrl).catch(() => {})

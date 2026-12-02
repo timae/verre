@@ -11,6 +11,8 @@ import { isSameOrigin } from '@/lib/csrf'
 import { withSessionMutation, ContractRefused, type MutationCtx } from '@/lib/sessionMutation'
 import { contractFailure } from '@/lib/sessionRehydrate'
 import { openSessionFor } from '@/lib/sessionRoute'
+import { ContractCatalogBusy } from '@/lib/sessionMutation'
+import { catalogGateBusy } from '@/lib/catalogLock'
 
 // POST /api/session/<code>/visit — a logged-in participant opened the moment.
 // Promotes the session (a logged-in act), writes the durable member row, and
@@ -44,7 +46,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   // Promotion runs BEFORE this route's own contract (the locks are not
   // re-entrant). Best-effort: a visit still registers in a Redis-only session.
   try { await ensurePromoted(c, opened.meta) }
-  catch (err) { console.error('[visit] promotion failed', { code: c, err }) }
+  catch (err) { if (err instanceof ContractCatalogBusy) return catalogGateBusy(); console.error('[visit] promotion failed', { code: c, err }) }
 
   let displayName: string
   try {

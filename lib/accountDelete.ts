@@ -6,6 +6,7 @@ import { redis, k, scanKeys, lifespanTTL, createFailFastRedis, type FailFastRedi
 import { userIdentityId } from '@/lib/identity'
 import { deleteAllNativeSessions } from '@/lib/identityStore'
 import { withSessionLocks, scopedInvalidate, type LockedSession } from '@/lib/sessionMutation'
+import { takeCatalogGate, CatalogGateBusy, markOrigin } from '@/lib/catalogLock'
 import { acquireSessionLock, releaseSessionLock, renewSessionLock, sessionLockHeld, sessionLockKey, fencedDel, lockTiming } from '@/lib/sessionLock'
 import type { SessionMeta, WineMeta } from '@/lib/session'
 import { bumpLineupRevision, reclaimablePhotos } from '@/lib/occurrences'
@@ -295,6 +296,11 @@ async function attemptDelete(userId: number, opts: AccountDeleteOptions, reserve
     }
     await hooks.afterLeases?.()
     const out = await prisma.$transaction(async (tx): Promise<Committed> => {
+      // The catalogue gate first (lib/catalogLock.ts; after the leases, before
+      // every session lock): the cascade reaches saves and bottles. Busy →
+      // retryable, nothing done.
+      try { await takeCatalogGate(tx) }
+      catch (err) { if (err instanceof CatalogGateBusy) throw new AccountDeleteRetryableError('the catalogue is being updated; try again'); throw err }
       const locked = await withSessionLocks(tx, codes)
       // Entry checks for the leased codes, inside the locks: the lease is still
       // ours and the cache holds this incarnation (or nothing).
@@ -454,6 +460,9 @@ async function attemptDelete(userId: number, opts: AccountDeleteOptions, reserve
       // badges, session_members, mutes, blocks, user_sessions, auth_accounts,
       // auth_sessions. ratings.user_id and sessions.host_user_id are NO ACTION:
       // a session rating or hosted session missed above makes this refuse.
+      // Its cascades reach catalogue rows (added_by / reported_by SET NULL):
+      // an app change by the user (lib/catalogLock.ts).
+      await markOrigin(tx, 'user')
       await tx.$executeRaw`DELETE FROM users WHERE id = ${userId}`
       for (const u of [me[0].image_url, me[0].cover_photo_url]) if (u) reclaimUrls.push(u)
       for (const [u, own] of [[me[0].tile_impressions_url, me[0].tile_impressions_own_url], [me[0].tile_moments_url, me[0].tile_moments_own_url], [me[0].tile_cravings_url, me[0].tile_cravings_own_url]] as const) {

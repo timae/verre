@@ -1309,7 +1309,10 @@ model Producer {
   regionFolded  String?   @default(dbgenerated("catalog_fold_v1((region)::text)")) @map("region_folded")
   status        String    @default("provisional") @db.VarChar(16)
   linksTo       String?   @map("links_to") @db.VarChar(21)
-  curatorLocked String[]  @default([]) @map("curator_locked")
+  // @ignore: the catalogue import (part 2) drops this column. The client must not
+  // write it (it would send the default on every insert), or this release fails
+  // every mint once the column is gone. Nothing reads it.
+  curatorLocked String[]  @default([]) @map("curator_locked") @ignore
   addedBy       Int?      @map("added_by")
   curatedBy     Int?      @map("curated_by")
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -1424,7 +1427,10 @@ model WineProduct {
   scope         String    @db.VarChar(16)
   status        String    @default("provisional") @db.VarChar(16)
   linksTo       String?   @map("links_to") @db.VarChar(21)
-  curatorLocked String[]  @default([]) @map("curator_locked")
+  // @ignore: the catalogue import (part 2) drops this column. The client must not
+  // write it (it would send the default on every insert), or this release fails
+  // every mint once the column is gone. Nothing reads it.
+  curatorLocked String[]  @default([]) @map("curator_locked") @ignore
   addedBy       Int?      @map("added_by")
   curatedBy     Int?      @map("curated_by")
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -1555,7 +1561,10 @@ model WineVintage {
   // a vintage is SELECTED from the product view, never searched.
   status        String    @default("provisional") @db.VarChar(16)
   linksTo       String?   @map("links_to") @db.VarChar(21)
-  curatorLocked String[]  @default([]) @map("curator_locked")
+  // @ignore: the catalogue import (part 2) drops this column. The client must not
+  // write it (it would send the default on every insert), or this release fails
+  // every mint once the column is gone. Nothing reads it.
+  curatorLocked String[]  @default([]) @map("curator_locked") @ignore
   addedBy       Int?      @map("added_by")
   curatedBy     Int?      @map("curated_by")
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)

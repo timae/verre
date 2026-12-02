@@ -23,6 +23,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { NextRequest } from 'next/server'
 import { nanoid } from 'nanoid'
 import { prisma } from '../../lib/prisma.ts'
+import { gatedTx } from './lib/gatedTx.mts'
 import { redis, scanKeys } from '../../lib/redis.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -230,7 +231,7 @@ async function basics() {
   check('(1d) craving it there changes nothing (one craving per wine; the first place kept)',
     JSON.stringify(r2.json) === SAVED && after.length === 1 && after[0].wine_id === b1 && after[0].id === rows[0].id, after)
   // Another vintage of the same product: its own row.
-  const v2020 = await prisma.$transaction(tx => (catalogWrite.createVintage as (p: string, y: number | null, u: null, a: null, tx: unknown) => Promise<{ id: string }>)(e.productId, 2020, null, null, tx))
+  const v2020 = await gatedTx(prisma, tx => (catalogWrite.createVintage as (p: string, y: number | null, u: null, a: null, tx: unknown) => Promise<{ id: string }>)(e.productId, 2020, null, null, tx))
   const b4 = await addBottle(code2, as(H), { ...e, vintageId: v2020.id })
   check('(1e) the 2020 of the same wine is not saved by the 2019\'s craving', (await rowIn(code2, T, b4))?.saved === false)
   await crave(code2, T, b4)
@@ -757,7 +758,7 @@ async function purge() {
   await crave(code, W, bp)
   const wVisible = (await rowsOf(W)).find(x => x.vintage_id === null)!
   await prisma.$executeRaw`INSERT INTO catalog_review_items (entity_type, entity_id, reason) VALUES ('vintage', ${e.vintageId}, 'user-mint') ON CONFLICT DO NOTHING`.catch(() => 0)
-  await prisma.$transaction(tx => pv(tx, e.vintageId!))
+  await gatedTx(prisma, tx => pv(tx, e.vintageId!))
   const t2 = await rowsOf(T)
   check('(17b) T: (wine, 2019) and (wine, any year) collide → one row, the EARLIER one (both visible)', t2.length === 1 && t2[0].id === Math.min(...tRows.map(x => x.id)) && t2[0].vintage_id === null && t2[0].product_id === e.productId, t2)
   const w2 = await rowsOf(W)
@@ -765,7 +766,7 @@ async function purge() {
   check('(17b) the bottles keep their product, lose the vintage', (await prisma.wine.findUniqueOrThrow({ where: { id: bv }, select: { vintageId: true, productId: true } })).vintageId === null)
   check('(17b) the vintage row and its review item are gone', (await prisma.wineVintage.count({ where: { id: e.vintageId! } })) === 0
     && Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM catalog_review_items WHERE entity_id = ${e.vintageId}`)[0].n) === 0)
-  await prisma.$transaction(tx => pp(tx, e.productId))
+  await gatedTx(prisma, tx => pp(tx, e.productId))
   const t3 = await rowsOf(T)
   check('(17c) a product purge leaves the craving, unlinked, with its snapshot', t3.length === 1 && t3[0].product_id === null && t3[0].name === e.name, t3)
   const list = await cravingsOf(T, T)
@@ -821,7 +822,7 @@ async function savedShape() {
   section('§ 19 Saved: one wine with its saved vintages, and your ratings of it that you may see')
   const { H, T, code } = await moment({ blind: true })
   const e = await entry('Saved')
-  const v2020 = await prisma.$transaction(tx => (catalogWrite.createVintage as (p: string, y: number | null, u: null, a: null, tx: unknown) => Promise<{ id: string }>)(e.productId, 2020, null, null, tx))
+  const v2020 = await gatedTx(prisma, tx => (catalogWrite.createVintage as (p: string, y: number | null, u: null, a: null, tx: unknown) => Promise<{ id: string }>)(e.productId, 2020, null, null, tx))
   const b19 = await addBottle(code, as(H), e)
   const b20 = await addBottle(code, as(H), { ...e, vintageId: v2020.id })
   const bAny = await addBottle(code, as(H), { ...e, vintageId: null })
@@ -1181,7 +1182,7 @@ async function purgeSaves() {
   await crave(code, T, bh)
   await reveal(code, as(H), bm)
   check('(37a) before: the revealed bottle\'s save counts (one row, one count)', (await cravingsOf(T, T)).length === 1 && (await countFor(T, T)) === 1)
-  await prisma.$transaction(tx => pp(tx, e.productId))
+  await gatedTx(prisma, tx => pp(tx, e.productId))
   const list = await cravingsOf(T, T)
   check('(37b) after the purge: still one row, its name, one count, one badge', list.length === 1 && list[0].name === e.name && (await countFor(T, T)) === 1 && (await badges(T)) === 1, list)
   const s = (await saved(T)).json as unknown as { name: string }[]
@@ -1214,7 +1215,7 @@ async function purgeLocks() {
       await holder.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`session:${code}`])
       await holder.query('SELECT id FROM sessions WHERE id = $1 FOR UPDATE', [sid])
       let purgeErr = ''
-      const pending = prisma.$transaction(tx => run(tx, label === 'vintage' ? e.vintageId! : e.productId)).catch(err => { purgeErr = String((err as Error).message) })
+      const pending = gatedTx(prisma, tx => run(tx, label === 'vintage' ? e.vintageId! : e.productId)).catch(err => { purgeErr = String((err as Error).message) })
       let waited = false
       for (let i = 0; i < 100 && !waited; i++) {
         const w = await holder.query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()`)
@@ -1263,7 +1264,7 @@ async function purgeLocks() {
       await holder.query('SELECT id FROM sessions WHERE id = $1 FOR UPDATE', [sid])
       let purgeErr = ''
       let finished = false
-      const pending = prisma.$transaction(tx => pp(tx, e.productId)).catch(err => { purgeErr = String((err as Error).message) }).finally(() => { finished = true })
+      const pending = gatedTx(prisma, tx => pp(tx, e.productId)).catch(err => { purgeErr = String((err as Error).message) }).finally(() => { finished = true })
       const waited = await blocked(holder, () => finished)
       let holderErr = ''
       try { await holder.query(`SET LOCAL statement_timeout = '5s'`); await holder.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`cravings:${T.id}`]) }
@@ -1289,7 +1290,7 @@ async function purgeLocks() {
       await holder.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`cravings:${T.id}`])
       let purgeErr = ''
       let finished = false
-      const pending = prisma.$transaction(tx => pp(tx, e.productId)).catch(err => { purgeErr = String((err as Error).message) }).finally(() => { finished = true })
+      const pending = gatedTx(prisma, tx => pp(tx, e.productId)).catch(err => { purgeErr = String((err as Error).message) }).finally(() => { finished = true })
       const waited = await blocked(holder, () => finished)
       await holder.query('COMMIT')
       await pending
@@ -1306,7 +1307,7 @@ async function purgeLocks() {
     await reveal(code, as(H), b)
     const cr = await import('../../lib/cravings.ts') as Record<string, unknown>
     const convert = cr.maturedSavesToCravings as (tx: unknown, w: string[], m: number[]) => Promise<boolean>
-    const out = await prisma.$transaction(tx => convert(tx, [b], []))
+    const out = await gatedTx(prisma, tx => convert(tx, [b], []))
     check('(38e) a save in a moment the purge does not hold: refused, nothing written', out === false && (await rowsOf(T)).length === 0 && ((await markersOf(T)) ?? []).length === 1, { out, rows: await rowsOf(T) })
     check('(38e) …and the purge itself exports the refusal (PurgeRaced)', typeof catalogWrite.PurgeRaced === 'function')
   }
@@ -1331,7 +1332,7 @@ async function purgeLocks() {
       // backend, blocked by the holder: its granted TUPLE lock is the row it is
       // queued on (Codex 2026-11-28 r2).
       let purgePid: number | undefined
-      const pending = prisma.$transaction(async tx => {
+      const pending = gatedTx(prisma, async tx => {
         const [backend] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`
         purgePid = backend.pid
         await pv(tx, vid)

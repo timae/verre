@@ -6,6 +6,7 @@
 //   const e = await mintEntry({ producer: 'Domaine X', name: 'Cuvée Y', colour: 'red', year: 2019 })
 //   await postWine(code, actor, { id, ...pick(e) })
 import { prisma } from '../../../lib/prisma.ts'
+import { gatedTx } from './gatedTx.mts'
 import { createProducer, createProduct, createVintage } from '../../../lib/catalogWrite.ts'
 
 export type Entry = { producerId: string; productId: string; vintageId: string | null; name: string; producer: string; year: number | null | undefined }
@@ -34,7 +35,7 @@ export function kindOf(type: string): { colour: 'red' | 'white' | 'rose' | null;
 }
 
 export async function mintEntry(spec: EntrySpec): Promise<Entry> {
-  return prisma.$transaction(async (tx) => {
+  return gatedTx(prisma, async (tx) => {
     const producerId = spec.producerId ?? (await createProducer({ name: spec.producer }, null, tx)).id
     const product = await createProduct({
       name: spec.name, producerId, colour: spec.colour ?? undefined, sparkling: spec.sparkling,

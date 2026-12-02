@@ -78,6 +78,7 @@ if (apply) {
 const { prisma } = await import('../lib/prisma.ts')
 const { redis, k } = await import('../lib/redis.ts')
 const { withSessionLocks, bumpGeneration } = await import('../lib/sessionMutation.ts')
+const { takeCatalogGate, markOrigin } = await import('../lib/catalogLock.ts')
 const { createProducer, createProduct, createVintage, publishSearchWords, isCatalogYear } = await import('../lib/catalogWrite.ts')
 const { loadEntries, snapshotFromEntry, entryKey } = await import('../lib/catalogEntries.ts')
 const { relinkOccurrence, bumpLineupRevision, reclaimablePhotos } = await import('../lib/occurrences.ts')
@@ -173,6 +174,12 @@ try {
   await prisma.$transaction(async (tx) => {
     txRef = tx
     Object.assign(out, await boundTransaction(tx, { apply, expectDb }))
+    // The catalogue gate before any other lock (lib/catalogLock.ts): a delivery
+    // batch never interleaves with this run's mints and re-links.
+    await takeCatalogGate(tx)
+    // Its mints are our curation work, not the adders' (the change journal's
+    // origin, lib/catalogLock.ts): staff, which the mints' own `user` marks keep.
+    await markOrigin(tx, 'staff')
     if (!withoutFile2) {
       const [f2] = await tx.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM wine_products WHERE country IS NOT NULL OR description IS NOT NULL OR vinification IS NOT NULL`
       if (!f2.n) refuse('file 2 is not applied (no product carries an origin): apply it first, or pass --without-file2 to abandon it (our first mint ends it)')
