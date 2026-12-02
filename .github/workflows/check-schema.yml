@@ -567,9 +567,14 @@ jobs:
           AUTH_SECRET: ci-only-catalog-import-secret-0123456789
 
     # The runner waits for both services to report healthy before the first
-    # step, and the first probe comes one interval after the start: 2 s, not 10.
-    # pg_isready over TCP: the image's first-start init server listens only on
-    # its socket, so it can't pass for the real one.
+    # step. Probes come every second only while a service is STARTING (until
+    # its first healthy probe; checked on Docker 29), then every 5 minutes: Docker
+    # keeps probing for the container's whole life, and a probe's PING shows
+    # up in the Redis MONITOR windows of the rehydration suites, which assert
+    # every command they see (a plain 2 s interval failed release B's "second
+    # dry run" check, 2026-12-02). pg_isready over TCP: the image's
+    # first-start init server listens only on its socket, so it can't pass
+    # for the real one.
     services:
       # The add-flow suite drives lib/session.ts's real Redis→Postgres wine
       # writers (mirrorLineup / reassignProvenance) and addWineToSession.
@@ -585,9 +590,11 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping"
-          --health-interval 2s
+          --health-start-period 120s
+          --health-start-interval 1s
+          --health-interval 300s
           --health-timeout 2s
-          --health-retries 15
+          --health-retries 3
       postgres:
         image: postgres:17-alpine
         env:
@@ -598,9 +605,11 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U prisma -d shadow"
-          --health-interval 2s
+          --health-start-period 120s
+          --health-start-interval 1s
+          --health-interval 300s
           --health-timeout 2s
-          --health-retries 15
+          --health-retries 3
 
   # One status for the workflow, under the name the single job had (`check`):
   # red unless every group passed. `always()` so it reports a failed, cancelled
