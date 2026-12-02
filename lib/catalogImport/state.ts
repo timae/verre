@@ -32,6 +32,8 @@ const MAX_ROUNDS = 64
 const AUDIT_TYPE = { producer: 'producer', wine: 'product', year: 'vintage' } as const
 
 type ProducerRow = { id: string; name: string; country: string | null; region: string | null; website: string | null; status: string; links_to: string | null }
+// abv is read as `trim_scale(abv)::text`, the form `abvText` gives a sent value (stored 12.50 →
+// "12.5", 14.00 → "14"), so the planner compares alcohol by VALUE: the settle mirror, `touched`.
 type WineRow = {
   id: string; scope: string; name: string; category: string; style: string | null; colour: string | null; sparkling: boolean
   abv: string | null; grapes: string[]; region: string | null; country: string | null; description: string | null
@@ -86,7 +88,7 @@ export async function loadState(tx: Tx, rows: Record<string, unknown>[]): Promis
     if (y.length) {
       grew = true
       for (const x of y) asked.years.add(x)
-      for (const r of await tx.$queryRaw<YearRow[]>`SELECT id, product_id, year, abv::text AS abv, grapes, grapes_override, status, links_to
+      for (const r of await tx.$queryRaw<YearRow[]>`SELECT id, product_id, year, trim_scale(abv)::text AS abv, grapes, grapes_override, status, links_to
           FROM wine_vintages WHERE id = ANY(${y}::text[]) ORDER BY id FOR UPDATE`) years.set(r.id, r)
     }
     for (const id of seeds.slotYears) { const r = years.get(id); if (r) want.full.add(r.product_id) }
@@ -103,7 +105,7 @@ export async function loadState(tx: Tx, rows: Record<string, unknown>[]): Promis
     if (wv.length) {
       grew = true
       for (const x of wv) asked.wines.add(x)
-      for (const r of await tx.$queryRaw<WineRow[]>`SELECT id, scope, name, category, style, colour, sparkling, abv::text AS abv, grapes, region,
+      for (const r of await tx.$queryRaw<WineRow[]>`SELECT id, scope, name, category, style, colour, sparkling, trim_scale(abv)::text AS abv, grapes, region,
             country, description, vinification, status, links_to
           FROM wine_products WHERE id = ANY(${wv}::text[]) ORDER BY id FOR UPDATE`) wines.set(r.id, r)
     }
@@ -113,7 +115,7 @@ export async function loadState(tx: Tx, rows: Record<string, unknown>[]): Promis
     if (wf.length) {
       grew = true
       for (const x of wf) fullWines.add(x)
-      for (const r of await tx.$queryRaw<YearRow[]>`SELECT id, product_id, year, abv::text AS abv, grapes, grapes_override, status, links_to
+      for (const r of await tx.$queryRaw<YearRow[]>`SELECT id, product_id, year, trim_scale(abv)::text AS abv, grapes, grapes_override, status, links_to
           FROM wine_vintages WHERE product_id = ANY(${wf}::text[]) ORDER BY id FOR UPDATE`) { years.set(r.id, r); want.years.add(r.id); asked.years.add(r.id) }
     }
     const yi = fresh(new Set(years.keys()), incomingDone)

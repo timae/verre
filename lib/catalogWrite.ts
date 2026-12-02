@@ -503,9 +503,10 @@ export function normalizeAbv(raw: unknown): number | null {
 // on that year (lib/catalogEntries.ts `vintageAbvSql`), with no marker.
 // 🔒 The FIRST value wins: at most one open report per vintage (the partial
 // unique `catalog_review_items_open_abv_key`), so a second report, or one on a
-// year that already carries an alcohol, is ignored without an error. The year
-// getting its own alcohol settles the open report in the database (the trigger
-// `wine_vintages_abv_settles_report`, 20261128120000). Inside the
+// year that already carries an alcohol, is ignored without an error. A change
+// of the year's alcohol to a different value settles the open report in the
+// database, whoever writes it (the trigger `wine_vintages_abv_settles_report`,
+// 20261128120000, any change since 20261202090000). Inside the
 // bottle write's transaction (lib/catalogLink.ts `applyLink`), on the EFFECTIVE
 // vintage the pick resolved to, before the entry is read for the snapshot: the
 // reporter's bottle carries the value through the normal snapshot.

@@ -648,7 +648,12 @@ try {
     // The old-generation session still holds the one real-session slot: it can only be abandoned.
     const busy = await open(openBody(sid('gen'), expected))
     ok(busy.status === 409 && busy.json.error.code === 'session_busy', 'a new REAL open while the old-generation session is open → 409 session_busy')
-    ok((await abandon(s)).json.state === 'abandoned', 'abandon works whatever the handshake says')
+    // 🔒 Abandon checks no pin and not the hold (interpretation 13): the sender abandons a session
+    // left over from before a restore while the hold is still on.
+    process.env.CATALOG_IMPORT_HOLD = '1'
+    try {
+      ok((await abandon(s)).json.state === 'abandoned', 'abandon works whatever the handshake says: an older generation, under the hold')
+    } finally { delete process.env.CATALOG_IMPORT_HOLD }
     const real = sid('gen')
     const fresh = await open(openBody(real, expected))
     ok(fresh.status === 200 && fresh.json.generation === live.generation, '… after its abandon, a new real open with the new generation → 200')
@@ -1041,6 +1046,35 @@ try {
     ok((await b('b4')).abv === '12.00', 'the bottle shows the year\'s delivered alcohol')
     const dc3 = await deliver([[{ op: 'close', type: 'report', id: rep3.id, reason: 'again' }]])
     ok(dc3.acks[0].json.outcome === 'applied' && dc3.acks[0].json.rows[0].lastChange === await lastOf('report', String(rep3.id)), 'a close of a closed report: applied, a no-op, its lastChange answered')
+    // Any change of a year's alcohol to a DIFFERENT value settles its open report (20261202090000,
+    // any writer). Through the app a report opens only while its year has none, so one on a year
+    // with a value is set up by hand (the named race of 20261128120000).
+    const report = async (abv: number) => (await tx(() => q<{ id: number }>(`INSERT INTO catalog_review_items (entity_type, entity_id, reason, abv) VALUES ('vintage', $1, 'user-abv', $2) RETURNING id`, [P('y3'), abv])))[0].id
+    const repState = async (n: number) => (await q(`SELECT resolution, resolved_by, note FROM catalog_review_items WHERE id = $1`, [n]))[0]
+    const rep4 = await report(13)
+    const dc4 = await deliver([[{ op: 'upsert', type: 'year', id: P('y3'), seen: await L('year', 'y3'), abv: 14 }]])
+    const c4 = await repState(rep4)
+    const f4 = await q(`SELECT op, origin_pos FROM catalog_feed WHERE entity_type = 'report' AND entity_id = $1 ORDER BY n`, [String(rep4)])
+    ok(dc4.acks[0].json.outcome === 'applied' && c4.resolution === 'value-set' && c4.resolved_by === null && c4.note === null
+      && f4.some(e => e.op === 'close' && JSON.stringify(e.origin_pos) === '[]'), 'a delivered 12 → 14 settles the open report: value-set, a derived close on the feed', { c4, f4 })
+    ok((await b('b4')).abv === '14.00', '… and the bottle follows the new value')
+    const rep5 = await report(13)
+    const dc5 = await deliver([[
+      { op: 'upsert', type: 'year', id: P('y3'), seen: await L('year', 'y3'), abv: 14 },
+      { op: 'close', type: 'report', id: rep5, reason: 'checked, 14 stays' },
+    ]])
+    const c5 = await repState(rep5)
+    ok(dc5.acks[0].json.outcome === 'applied' && c5.resolution === 'not-taken' && c5.note === 'checked, 14 stays',
+      'the same 14 again (stored 14.00) settles nothing: the close in the same batch applies, not-taken', c5)
+    await deliver([[{ op: 'upsert', type: 'year', id: P('y3'), seen: await L('year', 'y3'), abv: 12.5 }]])
+    const rep6 = await report(13)
+    const dc6 = await deliver([[
+      { op: 'upsert', type: 'year', id: P('y3'), seen: await L('year', 'y3'), abv: 12.5 },
+      { op: 'close', type: 'report', id: rep6, reason: 'checked, 12.5 stays' },
+    ]])
+    ok(dc6.acks[0].json.outcome === 'applied' && (await repState(rep6)).resolution === 'not-taken', '12.5 sent on a stored 12.50 is the same value: not-taken')
+    const dc7 = await deliver([[{ op: 'upsert', type: 'year', id: P('y3'), seen: await L('year', 'y3'), abv: 12.25 }]])
+    ok(dc7.acks[0].json.outcome === 'applied' && (await repState(rep6)).resolution === 'not-taken', 'a later change never reopens or re-settles a closed report')
 
     // Retire, unretire (audit both), a merge into a same-batch create, a late refusal.
     const dr = await deliver([[{ op: 'retire', type: 'producer', id: P('p3'), seen: await L('producer', 'p3') }]])

@@ -172,10 +172,11 @@ async function makeProduct(id, producerId, extra = '') {
   })
 }
 
-// § 23: the trigger that settles a year's open alcohol report when the year gets
-// its alcohol (20261128120000, asked by the catalogue-maintenance side). Its own
-// fixtures; reset() clears them (review items and vintages by the test_ prefix,
-// users from 900000).
+// § 23: the trigger that settles a year's open alcohol report when the year's
+// alcohol changes to a different value, NULL to a value included (20261128120000,
+// widened to any change by 20261202090000; asked by the catalogue-maintenance side,
+// ruled for any writer). Its own fixtures; reset() clears them (review items and
+// vintages by the test_ prefix, users from 900000).
 async function abvSettleSection() {
   const q = async (sql, params) => { try { return await raw(sql, params) } catch (e) { return { error: String(e.message || e).split('\n')[0] } } }
   const SENTINEL = 'test rollback sentinel'
@@ -185,9 +186,11 @@ async function abvSettleSection() {
   await makeProduct('test_wpAS', 'test_pAS')
   await prisma.$executeRawUnsafe(`INSERT INTO wine_vintages (id,product_id,year,status,abv) VALUES
     ('test_vAS1','test_wpAS',2018,'confirmed',NULL), ('test_vAS2','test_wpAS',2019,'confirmed',NULL),
-    ('test_vAS3','test_wpAS',2020,'confirmed',13)`)
+    ('test_vAS3','test_wpAS',2020,'confirmed',13), ('test_vAS4','test_wpAS',2021,'confirmed',13)`)
   // vAS1: an open report, an earlier resolved one, a user-mint item. vAS2: an open
-  // report. vAS3: an open report on a year that already has a value (by hand).
+  // report. vAS3 and vAS4: an open report on a year that already has a value (by
+  // hand: the report writer accepts one only while the year's abv is NULL, so this
+  // is the named race of 20261128120000).
   // An alcohol report starts open (the report guard, 20261201090000): the earlier
   // one is opened, then closed by hand, before the open one on the same year.
   await prisma.$executeRawUnsafe(`INSERT INTO catalog_review_items (entity_type,entity_id,reason,abv,reported_by) VALUES
@@ -197,19 +200,23 @@ async function abvSettleSection() {
   await prisma.$executeRawUnsafe(`INSERT INTO catalog_review_items (entity_type,entity_id,reason,abv,reported_by) VALUES
     ('vintage','test_vAS1','user-abv',13.5,900970),
     ('vintage','test_vAS2','user-abv',11,900971),
-    ('vintage','test_vAS3','user-abv',14,900970)`)
+    ('vintage','test_vAS3','user-abv',14,900970),
+    ('vintage','test_vAS4','user-abv',12,900971)`)
   await prisma.$executeRawUnsafe(`INSERT INTO catalog_review_items (entity_type,entity_id,reason) VALUES ('vintage','test_vAS1','user-mint')`)
   const open = async () => {
     const r = await q(`SELECT entity_id || ':' || reason AS k FROM catalog_review_items WHERE entity_id LIKE 'test_vAS%' AND resolved_at IS NULL`)
     return Array.isArray(r) ? r.map(x => x.k).sort().join(',') : JSON.stringify(r)
   }
-  const ALL_OPEN = 'test_vAS1:user-abv,test_vAS1:user-mint,test_vAS2:user-abv,test_vAS3:user-abv'
-  ok(await open() === ALL_OPEN, `fixtures: four open items (${await open()})`)
+  const ALL_OPEN = 'test_vAS1:user-abv,test_vAS1:user-mint,test_vAS2:user-abv,test_vAS3:user-abv,test_vAS4:user-abv'
+  ok(await open() === ALL_OPEN, `fixtures: five open items (${await open()})`)
 
   await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = NULL WHERE id IN ('test_vAS1','test_vAS2')`)
   ok(await open() === ALL_OPEN, 'an update that leaves abv NULL settles nothing')
-  await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = 14.5 WHERE id = 'test_vAS3'`)
-  ok(await open() === ALL_OPEN, 'a value changed to another value settles nothing (only NULL to a value fires)')
+  await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = 13.00 WHERE id = 'test_vAS3'`)
+  await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = '13'::numeric WHERE id = 'test_vAS3'`)
+  ok(await open() === ALL_OPEN, 'the same value written again settles nothing, compared numerically (13 = 13.00)')
+  await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = NULL WHERE id = 'test_vAS4'`)
+  ok(await open() === ALL_OPEN, 'a value cleared to NULL settles nothing')
 
   let inside = null
   try {
@@ -225,22 +232,41 @@ async function abvSettleSection() {
   ok(await open() === ALL_OPEN, '…and a rolled-back delivery leaves them open')
 
   await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = 12.5 WHERE id IN ('test_vAS1','test_vAS2')`)
-  ok(await open() === 'test_vAS1:user-mint,test_vAS3:user-abv',
-    `committed: both filled years' reports settled; another reason on the same year and a report on a year that already had a value stay open (${await open()})`)
-  const rows = await q(`SELECT entity_id, abv::text AS abv, reported_by, resolved_at, resolved_by FROM catalog_review_items
+  ok(await open() === 'test_vAS1:user-mint,test_vAS3:user-abv,test_vAS4:user-abv',
+    `committed: both filled years' reports settled; another reason on the same year and the untouched valued years' reports stay open (${await open()})`)
+  const rows = await q(`SELECT entity_id, abv::text AS abv, reported_by, resolved_at, resolved_by, resolution FROM catalog_review_items
     WHERE entity_id IN ('test_vAS1','test_vAS2') AND reason = 'user-abv' ORDER BY entity_id, abv`)
   const by = k => Array.isArray(rows) ? rows.find(r => `${r.entity_id}:${r.abv}` === k) : null
   ok(by('test_vAS1:13.50')?.resolved_at && by('test_vAS1:13.50').resolved_by === null && by('test_vAS1:13.50').reported_by === 900970
-     && by('test_vAS2:11.00')?.resolved_at && by('test_vAS2:11.00').resolved_by === null && by('test_vAS2:11.00').reported_by === 900971,
-    `a settled report keeps its value and its reporter, with a time and no resolver (${JSON.stringify(rows)})`)
+     && by('test_vAS2:11.00')?.resolved_at && by('test_vAS2:11.00').resolved_by === null && by('test_vAS2:11.00').reported_by === 900971
+     && by('test_vAS1:13.50').resolution === 'value-set' && by('test_vAS2:11.00').resolution === 'value-set',
+    `a settled report keeps its value and its reporter, with a time, 'value-set' and no resolver (${JSON.stringify(rows)})`)
   ok(by('test_vAS1:12.00') && new Date(by('test_vAS1:12.00').resolved_at).toISOString() === '2026-01-01T00:00:00.000Z' && by('test_vAS1:12.00').resolved_by === 900971,
     'an earlier resolved report is untouched (its time and resolver)')
+
+  // 20261202090000: a value changed to a DIFFERENT value settles, whoever writes (here a
+  // write marked staff, the hand-fix recipe's origin); a closed report never reopens.
+  await prisma.$transaction(async tx => {
+    await tx.$executeRawUnsafe(`SELECT set_config('verre.catalog_origin', '{"kind":"app","actor":"staff"}', true)`)
+    await tx.$executeRawUnsafe(`UPDATE wine_vintages SET abv = 14.5 WHERE id = 'test_vAS3'`)
+  })
+  const settled3 = await q(`SELECT resolved_at, resolved_by, resolution FROM catalog_review_items WHERE entity_id = 'test_vAS3' AND reason = 'user-abv'`)
+  ok(await open() === 'test_vAS1:user-mint,test_vAS4:user-abv' && Array.isArray(settled3) && settled3.length === 1
+     && settled3[0].resolved_at && settled3[0].resolved_by === null && settled3[0].resolution === 'value-set',
+    `🔒 a value changed to a different value (13 → 14.5) settles its open report, a write marked staff too: 'value-set', no resolver (${await open()}, ${JSON.stringify(settled3)})`)
+  await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = 15 WHERE id = 'test_vAS3'`)
+  const again3 = await q(`SELECT resolved_at, resolution FROM catalog_review_items WHERE entity_id = 'test_vAS3' AND reason = 'user-abv'`)
+  ok(Array.isArray(again3) && again3.length === 1 && Array.isArray(settled3) && new Date(again3[0].resolved_at).getTime() === new Date(settled3[0].resolved_at).getTime()
+     && again3[0].resolution === 'value-set' && await open() === 'test_vAS1:user-mint,test_vAS4:user-abv',
+    `…a later change leaves the closed report as it was (never reopened, no second settle) (${JSON.stringify(again3)})`)
+  await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = 12 WHERE id = 'test_vAS4'`)
+  ok(await open() === 'test_vAS1:user-mint', 'the cleared year filled again (NULL to a value) settles its report, still open after the clear')
 
   await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = NULL WHERE id = 'test_vAS1'`)
   await accepts('the year back to NULL: a new report on it is accepted (the settled one freed the year)',
     `INSERT INTO catalog_review_items (entity_type,entity_id,reason,abv,reported_by) VALUES ('vintage','test_vAS1','user-abv',10,900970)`)
   await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = 13 WHERE id = 'test_vAS1'`)
-  ok(await open() === 'test_vAS1:user-mint,test_vAS3:user-abv', '…and filling the year again settles that one too')
+  ok(await open() === 'test_vAS1:user-mint', '…and filling the year again settles that one too')
 
   // Negative control: the same delivery with the trigger off (rolled back).
   await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = NULL WHERE id = 'test_vAS2'`)
@@ -257,16 +283,16 @@ async function abvSettleSection() {
   ok(Array.isArray(without) && without[0]?.n === 1,
     `negative control: with the trigger disabled the same delivery leaves the report open${Array.isArray(without) ? '' : ` (${JSON.stringify(without)})`}`)
   await prisma.$executeRawUnsafe(`UPDATE wine_vintages SET abv = 12 WHERE id = 'test_vAS2'`)
-  ok(await open() === 'test_vAS1:user-mint,test_vAS3:user-abv', '…and with it on again (the rollback), the delivery settles it')
+  ok(await open() === 'test_vAS1:user-mint', '…and with it on again (the rollback), the delivery settles it')
 
   const trg = await q(`SELECT t.tgname, pg_get_triggerdef(t.oid) AS def, p.proconfig, p.prosecdef
     FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid WHERE t.tgrelid = 'wine_vintages'::regclass AND NOT t.tgisinternal ORDER BY t.tgname`)
   const mine = Array.isArray(trg) ? trg.find(t => t.tgname === 'wine_vintages_abv_settles_report') : null
   ok(Array.isArray(trg) && trg.map(t => t.tgname).join(',') === 'wine_vintages_abv_settles_report,wine_vintages_before_update,wine_vintages_feed_delete,wine_vintages_feed_insert,wine_vintages_feed_update,wine_vintages_no_truncate,wine_vintages_redirect_shared',
     `the triggers on wine_vintages are the settle, the guard, the journal's three, the TRUNCATE refusal and the shared-redirect guard (a new one changes the catalogue-maintenance side's schema fingerprint: tell them) (${Array.isArray(trg) ? trg.map(t => t.tgname).join(',') : JSON.stringify(trg)})`)
-  ok(mine?.def === 'CREATE TRIGGER wine_vintages_abv_settles_report AFTER UPDATE OF abv ON public.wine_vintages FOR EACH ROW WHEN (((old.abv IS NULL) AND (new.abv IS NOT NULL))) EXECUTE FUNCTION catalog_abv_report_settle()'
+  ok(mine?.def === 'CREATE TRIGGER wine_vintages_abv_settles_report AFTER UPDATE OF abv ON public.wine_vintages FOR EACH ROW WHEN (((old.abv IS DISTINCT FROM new.abv) AND (new.abv IS NOT NULL))) EXECUTE FUNCTION catalog_abv_report_settle()'
      && (mine.proconfig ?? []).includes('search_path=pg_catalog, public') && mine.prosecdef === false,
-    `its shape: AFTER UPDATE OF abv, per row, NULL to a value only; the function's search_path pinned, run as the caller (${mine ? JSON.stringify([mine.def, mine.proconfig, mine.prosecdef]) : 'missing'})`)
+    `its shape: AFTER UPDATE OF abv, per row, when abv changes to a different non-NULL value; the function's search_path pinned, run as the caller (${mine ? JSON.stringify([mine.def, mine.proconfig, mine.prosecdef]) : 'missing'})`)
 }
 
 async function main() {
@@ -1069,7 +1095,7 @@ async function main() {
   console.log('\n22. The catalogue model change: the expand migration (build step 2)')
   await modelChangeExpandSection({ prisma, ok, rejects, accepts, raw, makeProduct })
 
-  console.log('\n23. A year that gets its alcohol settles its open report (20261128120000)')
+  console.log('\n23. A year whose alcohol changes settles its open report (20261128120000, 20261202090000)')
   await abvSettleSection()
 
   await reset()

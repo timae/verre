@@ -908,9 +908,12 @@ function planOnce(rows: Record<string, unknown>[], state: State, forced: Map<num
       if (targetWine && finalYear !== undefined) effects.push(`slot:${targetWine}:${yearSlot(finalYear)}`)
       if (before) effects.push(`slot:${before.wine}:${yearSlot(before.year)}`)
     }
-    // An alcohol set on a year without one settles its open report (the database's trigger):
-    // a refused row that would have done that blocks a later close of the report.
-    const settles = before !== undefined && before.abv === null && fields.abv !== undefined && fields.abv !== null
+    // A year's alcohol changed to a DIFFERENT value settles its open report, NULL to a value
+    // included (the database's trigger, 20261202090000: AFTER UPDATE, so a created year never
+    // settles); the same value again or a clear to NULL does not. Both sides are `abvText`'s form
+    // (state.ts reads `trim_scale`), so 12.5 and a stored 12.50 are the same. A refused row that
+    // would have settled it blocks a later close of the report.
+    const settles = before !== undefined && fields.abv !== undefined && fields.abv !== null && fields.abv !== before.abv
       ? (reportsOfYear.get(id) ?? []).filter(r => reports.get(r)!.open) : []
     for (const r of settles) effects.push(key('report', String(r)))
     return finish(create || isUpdate ? () => {

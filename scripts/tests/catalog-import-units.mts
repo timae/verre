@@ -916,6 +916,33 @@ console.log('§ 11 the planner: merge, unmerge, retire, unretire, close, late ch
     ok(r2.ok && r2.transitions.filter(t => t.kind === 'close').length === 1, 'close first: the close applies, the alcohol after it has nothing left to settle')
   }
   expect([up('year', N.Y1, 0, { abv: 13, grapes: ['x'] }), close(11)], '0:field_invalid(grapes) 1:blocked', 'a close after a refused row that would have settled it → blocked')
+  // 20261202090000: ANY change of a year's alcohol to a different value settles its open report
+  // (state.ts loads abv as `trim_scale`, the form a sent value is normalised to).
+  {
+    const YV = I('YV'), YV2 = I('YV2')
+    const runV = (rows: Record<string, unknown>[]): PlanResult => {
+      const rs = rows.map(J), s = state(rs)
+      s.years.set(YV, { ...year(YV, N.W3, 2018)[1], abv: '12' })
+      s.years.set(YV2, { ...year(YV2, N.W3, 2017)[1], abv: '12.5' })
+      s.reports.set(14, { id: 14, vintage: YV, userAbv: true, open: true })
+      s.reports.set(15, { id: 15, vintage: YV2, userAbv: true, open: true })
+      return plan(rs, s)
+    }
+    const closes = (r: PlanResult) => (r.ok ? r.transitions.filter(t => t.kind === 'close').length : -1)
+    ok(closes(runV([up('year', YV, 0, { abv: 14 }), close(14)])) === 0, 'a value changed to another (12 → 14) settles the report: a close after it in the batch is a no-op')
+    ok(closes(runV([up('year', YV, 0, { abv: 12 }), close(14)])) === 1, 'the same value again settles nothing: the close applies (not-taken)')
+    ok(closes(runV([up('year', YV2, 0, { abv: num('12.50') }), close(15)])) === 1, '12.50 sent on a stored 12.5 is the same value: the close applies')
+    ok(closes(runV([up('year', YV2, 0, { abv: 12.25 }), close(15)])) === 0, '12.25 on 12.5 is a change: settled, the close a no-op')
+    ok(closes(runV([up('year', YV, 0, { abv: null }), close(14)])) === 1, 'a clear to null settles nothing: the close applies')
+    ok(closes(runV([up('year', YV, 0, { abv: 14 }), up('year', YV, 0, { abv: 12 }), close(14)])) === 0,
+      '12 → 14 → 12 in one batch: the first change settles it (the trigger fires per row), the close a no-op')
+    const same = runV([up('year', YV2, 0, { abv: num('12.50') })])
+    ok(same.ok && same.touched.years.length === 0, 'the same value in another spelling touches no bottle')
+    const rv = runV([up('year', YV, 0, { abv: 14, grapes: ['x'] }), close(14)])
+    ok(codes(rv) === '0:field_invalid(grapes) 1:blocked', `a close after a refused row that would have changed the value → blocked (${codes(rv)})`)
+    const rs = runV([up('year', YV, 0, { abv: 12, grapes: ['x'] }), close(14)])
+    ok(codes(rs) === '0:field_invalid(grapes)', `… one that would have written the same value leaves it unblocked (${codes(rs)})`)
+  }
   // touched
   {
     const r = run([up('producer', N.P, 7, { name: 'P renamed' }), up('producer', N.P3, 0, { country: 'AT' }), up('wine', N.W2, 0, { name: N.W2 }),
