@@ -360,7 +360,6 @@ function EditProfileForm({ userId, profile }: { userId: string; profile: FullPro
       <SettingsFooter saving={saving} error={error} onDiscard={() => router.back()} onSave={onSave} bottomInset={insets.bottom} />
       <TileCoverSheet
         tile={tileSheet}
-        shown={tileSheet ? profile.tiles[tileSheet]?.imageUrl ?? null : null}
         pinned={tileSheet ? profile.tiles[tileSheet]?.pinned === true : false}
         onClose={() => setTileSheet(null)}
         onUse={(tile, url) => saveTile(tile, async () => (await patchProfile({ tiles: { [tile]: url } })).tiles)}

@@ -256,7 +256,7 @@ const { canonicalPostAudience, applyVisibilityChanges } = await import('../../pa
 const { ensureBadgesSeedOnce } = await import('../../lib/badgeService.ts')
 const { ALL_BADGES } = await import('../../lib/badges.ts')
 const { resolveUser } = await import('../../lib/resolveUser.ts')
-const { listPickable, resolveTilePhotos, isOwnTile } = await import('../../lib/profileTiles.ts')
+const { listPickable, listPickablePage, resolveTilePhotos, isOwnTile } = await import('../../lib/profileTiles.ts')
 const { replaceProfileImage } = await import('../../lib/profileImage.ts')
 const { deleteAccountDurable, executeAccountDelete, AccountDeleteTooManyWipesError } = await import('../../lib/accountDelete.ts')
 
@@ -529,8 +529,23 @@ try {
   await resetLimits()
   const picker = await call(photosRoute.GET, 'GET', '/api/me/profile/photos?pool=impressions', P)
   check('picker: the re-hidden pin is not offered (pin null, not in photos)', picker.status === 200 && picker.json.pin === null && !picker.json.photos.includes(blind.url), picker.json)
-  const pickerM = await call(photosRoute.GET, 'GET', '/api/me/profile/photos?pool=moments', P)
-  check('picker: a pickable pin comes first', pickerM.json.pin === cover2 && pickerM.json.photos[0] === cover2, pickerM.json)
+  const pickerM = await call(photosRoute.GET, 'GET', '/api/me/profile/photos?pool=moments&paged=1', P)
+  const newestFirst = await listPickable('moments', P.id, 60)
+  check('picker: newest first, a pickable pin keeps its place', pickerM.json.pin === cover2 && newestFirst.length >= 2 && JSON.stringify(pickerM.json.photos) === JSON.stringify(newestFirst) && pickerM.json.next === null, pickerM.json)
+  const [firstRow] = await listPickablePage('moments', P.id, 1, null)
+  check('the cursor SQL: the page after the first row is the rest, in order', JSON.stringify((await listPickablePage('moments', P.id, 60, firstRow)).map(r => r.url)) === JSON.stringify(newestFirst.slice(1)) && firstRow.url === newestFirst[0])
+  const cursorOf = (r: { atUs: string; url: string }) => Buffer.from(`${r.atUs} ${r.url}`).toString('base64url')
+  const pageM = await call(photosRoute.GET, 'GET', `/api/me/profile/photos?pool=moments&paged=1&cursor=${cursorOf(firstRow)}`, P)
+  check('picker: a page after a cursor continues there, no pin, no next', pageM.status === 200 && JSON.stringify(pageM.json.photos) === JSON.stringify(newestFirst.slice(1)) && pageM.json.pin === null && pageM.json.next === null, pageM.json)
+  for (const bad of [`paged=1&cursor=${Buffer.from('abc x').toString('base64url')}`, `paged=1&cursor=${Buffer.from('123').toString('base64url')}`, `paged=1&cursor=${Buffer.from('123 ').toString('base64url')}`, `paged=1&cursor=${Buffer.from('9999999999999999999 x').toString('base64url')}`, `cursor=${cursorOf(firstRow)}`]) {
+    check(`picker: a malformed cursor → 400 (${bad.slice(0, 24)})`, (await call(photosRoute.GET, 'GET', `/api/me/profile/photos?pool=moments&${bad}`, P)).status === 400)
+  }
+  check('pin the OLDER cover → 200', (await patchProfile(P, { tiles: { moments: cover1 } })).status === 200)
+  const pickerOld = await call(photosRoute.GET, 'GET', '/api/me/profile/photos?pool=moments&paged=1', P)
+  check('picker: an older pin is NOT moved to the front', pickerOld.json.pin === cover1 && JSON.stringify(pickerOld.json.photos) === JSON.stringify(newestFirst) && pickerOld.json.photos[0] === cover2, pickerOld.json)
+  const legacyPicker = await call(photosRoute.GET, 'GET', '/api/me/profile/photos?pool=moments', P)
+  check('picker without paged (the app before paging): the pin first, no next', legacyPicker.json.pin === cover1 && legacyPicker.json.photos[0] === cover1 && legacyPicker.json.photos.length === newestFirst.length && !('next' in legacyPicker.json), legacyPicker.json)
+  check('pin back to cover2 → 200', (await patchProfile(P, { tiles: { moments: cover2 } })).status === 200)
   check('counts unchanged by pins / blind state', own.tiles.impressions.count === 2 && own.tiles.cravings.count === 2)
 
   const del2 = await deleteMoment(M2, P)
@@ -685,7 +700,7 @@ try {
   check('shown with an EMPTY pool: always live, never cleared as dead', tp.tiles.impressions.imageUrl === own1 && tp.tiles.impressions.pinned === true && (await pins(T.id)).i === own1, tp.tiles.impressions)
   check('another viewer sees it too', (await getProfile(T.id, V)).tiles.impressions.imageUrl === own1)
   await resetLimits()
-  const pk = await call(photosRoute.GET, 'GET', '/api/me/profile/photos?pool=impressions', T)
+  const pk = await call(photosRoute.GET, 'GET', '/api/me/profile/photos?pool=impressions&paged=1', T)
   check('picker: the own photo is the pin, listed first', pk.json.pin === own1 && pk.json.photos[0] === own1, pk.json)
   tr = await postTile(T, 'impressions')
   const own2 = tr.json.tiles?.impressions?.imageUrl as string
