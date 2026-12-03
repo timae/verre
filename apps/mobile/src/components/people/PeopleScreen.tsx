@@ -203,19 +203,11 @@ export function PeopleScreen({ userId, initialTab, initialKnown }: { userId: str
             )
           }
           ListFooterComponent={
-            <>
-              {listQ.isFetchingNextPage ? (
-                <View style={{ paddingVertical: 16, alignItems: 'center' }}>
-                  <ActivityIndicator color={theme.inkSoft} />
-                </View>
-              ) : null}
-              {own ? (
-                // .yo-foot
-                <VText variant="caption" color="inkFaint" style={{ marginTop: 12 }}>
-                  Friends = you follow each other.
-                </VText>
-              ) : null}
-            </>
+            listQ.isFetchingNextPage ? (
+              <View style={{ paddingVertical: 16, alignItems: 'center' }}>
+                <ActivityIndicator color={theme.inkSoft} />
+              </View>
+            ) : undefined
           }
           renderItem={({ item }) => (
             <PeopleRow

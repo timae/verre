@@ -61,11 +61,14 @@ export async function uploadTilePhoto(tile: TileKey, dataUrl: string): Promise<P
   return (await res.json()).tiles;
 }
 
-// The tile cover picker: the latest ≤ 60 pickable photos of one tile, the
-// current pin first while it is still pickable or is the tile's own upload
-// (`pin`, else null).
-export async function getTilePhotos(pool: TileKey): Promise<{ photos: string[]; pin: string | null }> {
-  const res = await apiFetch(`/api/me/profile/photos?pool=${pool}`);
+// The tile cover picker: one page (60) of a tile's pickable photos, newest
+// first, after a cursor (null = the first page); `next` = the next page's
+// cursor (null at the end). The first page leads with the tile's own upload
+// and carries `pin` (the current pin while it is still pickable or is the
+// tile's own upload, else null).
+export type TilePhotosPage = { photos: string[]; pin: string | null; next: string | null };
+export async function getTilePhotos(pool: TileKey, cursor: string | null): Promise<TilePhotosPage> {
+  const res = await apiFetch(`/api/me/profile/photos?pool=${pool}&paged=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
   if (!res.ok) await throwApiError(res);
   return res.json();
 }

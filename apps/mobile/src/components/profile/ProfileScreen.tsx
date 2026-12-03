@@ -764,7 +764,6 @@ export function ProfileScreen({ userId, root }: { userId: string; root?: boolean
         {own && ok ? (
           <TileCoverSheet
             tile={tileSheet}
-            shown={tileSheet ? profile.tiles[tileSheet]?.imageUrl ?? null : null}
             pinned={tileSheet ? profile.tiles[tileSheet]?.pinned === true : false}
             onClose={() => setTileSheet(null)}
             onUse={pinTilePhoto}

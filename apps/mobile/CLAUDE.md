@@ -1445,9 +1445,15 @@ CLAUDE.md § Session deletion (D8), `docs/dev/avatars.md`, README.
   the design's "From your tastings" grid is dropped.
 - **Tile covers** (R5g2, D3): long-press a tile (any tile of yours, an empty
   one too since 2026-11-12) → `TileCoverSheet` (screen-local
-  `BottomSheetModalProvider`, fixed snap, `BottomSheetScrollView` grid,
-  footer pinned through gorhom's footer). Pre-selected = the shown photo when
-  offered; Use Photo is live only when the selection differs from the current
+  `BottomSheetModalProvider`, fixed snap, a three-column
+  `BottomSheetFlatList`, footer pinned through gorhom's footer). EVERY
+  pickable photo, newest first, 60 a page by CURSOR (`paged=1`; the next page
+  loads as you scroll; one query per opening), a chosen pool photo in its
+  place, your own upload first. 🔒 Cells carry an explicit height, never
+  `aspectRatio` (2026-12-03: in a wrapping row Yoga stretched aspect-ratio
+  cells to their line, and every row after the first collapsed to nothing).
+  Pre-selected = the shown photo when offered (the pin, maybe on a page not
+  loaded yet); Use Photo is live only when the selection differs from the current
   pin. YOUR OWN PHOTO (ruled 2026-11-12): the first cell, Add Photo, opens
   Take Photo / Choose from Library (`pickPhoto`); the result joins the grid
   selected, and Use Photo uploads + pins it (`POST /api/me/profile/tiles/<tile>`;
@@ -1764,8 +1770,8 @@ README; suite § 16.
   then the `ToggleCard` "Only People You Know" / "Friends and people you
   follow · N", N = the first page's `knownCount`, the header's in-common count
   before it loads); `PeopleRow`s; one `useInfiniteQuery` per (id, tab, known,
-  q), search debounced 250 ms from 2 characters; "Friends = you follow each
-  other." under your own lists. States: per-tab empty ("No friends yet." /
+  q), search debounced 250 ms from 2 characters (no footer line under your
+  own lists: "Friends = you follow each other." removed 2026-12-03). States: per-tab empty ("No friends yet." /
   "No followers yet." / "Not following anyone yet."; theirs "No one here
   yet."), "No matches.", "No one you know here yet.", a 404 mid-visit →
   `CenteredMessage` "These people aren’t available", a failed load →

@@ -198,12 +198,23 @@ async function autoLatest(tile: TileKey, profileId: number, sharedWith?: number 
   return rows[0]?.url ?? null
 }
 
-// The picker: the latest `limit` distinct PICK photos.
+// The picker: distinct PICK photos, newest first (`url` breaks ties), a page
+// at a time AFTER a cursor: the last row of the previous page (its time in
+// microseconds and its url), so a photo that leaves or joins the pool between
+// two pages never shifts the next page (an offset would skip one).
+export type PhotoCursor = { atUs: string; url: string }
+export async function listPickablePage(tile: TileKey, profileId: number, limit: number, after: PhotoCursor | null): Promise<PhotoCursor[]> {
+  return prisma.$queryRaw<PhotoCursor[]>`
+    WITH grouped AS (
+      SELECT url, (EXTRACT(EPOCH FROM MAX(at)) * 1000000)::bigint AS at_us
+      FROM (${pool(tile, profileId, 'pick')}) p GROUP BY url
+    )
+    SELECT url, at_us::text AS "atUs" FROM grouped
+    ${after ? Prisma.sql`WHERE at_us < ${after.atUs}::bigint OR (at_us = ${after.atUs}::bigint AND url > ${after.url})` : Prisma.empty}
+    ORDER BY at_us DESC, url LIMIT ${limit}`
+}
 export async function listPickable(tile: TileKey, profileId: number, limit: number): Promise<string[]> {
-  const rows = await prisma.$queryRaw<{ url: string }[]>`
-    SELECT url FROM (${pool(tile, profileId, 'pick')}) p
-    GROUP BY url ORDER BY MAX(at) DESC LIMIT ${limit}`
-  return rows.map(r => r.url)
+  return (await listPickablePage(tile, profileId, limit, null)).map(r => r.url)
 }
 
 export type Pin = { url: string | null; own: boolean }
