@@ -207,6 +207,10 @@ COMMIT;
 
 A fix that changes copied details bumps `sessions.lineup_revision` of every moment holding an affected bottle (the El Carner fix of 2026-11-27 did).
 
+🔒 **Our own catalogue changes follow the import's rules** (contract v1 § 5; promised to the catalog-maintenance side 2026-12-03, reply 10): a hand fix now and the user-entry checking tool later move nothing on their own, and every consequence goes in the SAME transaction, so the journal shows each entity changed. A producer merge re-points every wine link to the survivor in that transaction; a wine merge leaves the loser no live year and no EAN; a producer is never retired while it has live wines (search would hide them all). The checking tool's rules are agreed with that side before it is built.
+
+🔒 **Deleting junk** (same reply): we may delete only a user-created entry that is still `provisional` (the data side never delivered into it) and that nothing uses (the keys refuse a delete while a bottle, a save, a year, a producer link or a merge pointer still points at it). Never an entry the data side delivered or confirmed. No notice per delete: the journal's `delete` and `catalog_purged` are the record, and a delete outside this rule is a finding on their side. Note the WHY in `docs/dev/catalog-manual-deletions.md`.
+
 ## 🔒 `product_producers.product_id` is ON DELETE CASCADE — deliberately
 
 **Ruled 2026-07-26 (Simon): we KEEP it.** Recorded because the data side's mirror
