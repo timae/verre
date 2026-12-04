@@ -14,13 +14,14 @@ import { useTheme } from '@/theme';
 // vero-you.css `.yo-toolrow`, `.yo-month`, `.yo-right`, `.yo-you`). The tool
 // button (the Moments tab's outlined pill since 2026-11-14) is `ui/ToolButton.tsx`.
 
-// .yo-toolrow: the tool button(s) + the search pill.
+// .yo-toolrow: the tool button(s) + the search pill (only a tap focuses it: the
+// row sits on a swipeable page, Discoveries' lists and People's).
 export function ToolRow({ children, query, onQuery, placeholder }: { children?: ReactNode; query: string; onQuery: (q: string) => void; placeholder: string }) {
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 8 }}>
       {children}
       <View style={{ flex: 1 }}>
-        <SheetSearchField value={query} onChangeText={onQuery} placeholder={placeholder} />
+        <SheetSearchField value={query} onChangeText={onQuery} placeholder={placeholder} tapToFocus />
       </View>
     </View>
   );

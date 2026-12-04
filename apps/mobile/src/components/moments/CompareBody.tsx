@@ -230,7 +230,7 @@ export function CompareToolbar({
         <Icon name="sort" size={16} color={sorted ? theme.accent : theme.inkSoft} />
       </Pressable>
       <View style={{ flex: 1 }}>
-        <SheetSearchField value={query} onChangeText={onQuery} placeholder="Search impressions"
+        <SheetSearchField value={query} onChangeText={onQuery} placeholder="Search impressions" tapToFocus
           onFocus={() => onSearchFocus?.(measureTopOf(rootRef))} onBlur={onSearchBlur} />
       </View>
       <AnchoredMenu anchor={sortAnchor} onClose={() => setSortAnchor(null)} right={sortRight} minWidth={190}>

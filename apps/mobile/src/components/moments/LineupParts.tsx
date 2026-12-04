@@ -1,8 +1,10 @@
 import { DashedAddRow } from '@/components/ui/DashedAddRow';
 import * as WebBrowser from 'expo-web-browser';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, Image, Keyboard, Linking, Pressable, useWindowDimensions, View, type ViewInstance } from 'react-native';
-import Reanimated, { clamp, Easing as ReEasing, interpolate, ReduceMotion, runOnJS, type SharedValue, SlideInLeft, SlideInRight, SlideOutLeft, SlideOutRight, useAnimatedProps, useAnimatedRef, useAnimatedStyle, useDerivedValue, useScrollOffset, useSharedValue, withTiming } from 'react-native-reanimated';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Reanimated, { clamp, Easing as ReEasing, interpolate, ReduceMotion, runOnJS, runOnUI, type SharedValue, useAnimatedProps, useAnimatedRef, useAnimatedStyle, useDerivedValue, useScrollOffset, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
+import { runOnUISync } from 'react-native-worklets';
 import Svg, { Path } from 'react-native-svg';
 
 const MorphPath = Reanimated.createAnimatedComponent(Path);
@@ -14,7 +16,7 @@ import { Thumb } from '@/components/ui/Thumb';
 import { BarTitle, useBarTitleProgress } from '@/components/VBar';
 import { GLASS_FILL, GUTTER, HERO_RATIO, HERO_SCRIM, heroBarHeight, TAB_BAR_CLEARANCE, usePhoneTokens } from '@/lib/layout';
 import type { RowHandle } from '@/components/profile/lists/ListParts';
-import type { Band } from '@/lib/impressionLayerCore';
+import { releaseTarget, type Band } from '@/lib/impressionLayerCore';
 import { alpha } from '@/theme/color';
 import { StarScore } from '@/components/scoring/StarScore';
 import { FullscreenImage } from '@/components/ui/FullscreenImage';
@@ -30,7 +32,7 @@ import { InlineField, LongPressable, markNoShake } from '@/components/ui/InPlace
 import { DATE_LOCALE } from '@/lib/locale';
 import { sessionWhen, kindLabel } from '@/lib/momentFormat';
 import { MOMENT_STATUS_CHANGE } from '@/lib/momentVisibilityCopy';
-import { motion, radius, useTheme } from '@/theme';
+import { motion, radius, springs, useTheme } from '@/theme';
 import { NoTopEdgeFade } from '@/components/ui/NoTopEdgeFade';
 
 
@@ -116,19 +118,6 @@ export type RevealProps = {
 // derives from it so the tabs/strip pin flush under the bar; overlays then pin
 // at PIN_Y = it − 1 (1px overlap) against sub-pixel rounding.
 
-// In-screen tab-swap motion (Simon's ask): the panes swap as one horizontal
-// push — the incoming pane slides in from the side it lives on (Compare from
-// the right, Line-up from the left) while the outgoing pane slides OUT toward
-// its own side. Equal durations keep the seam between the two exactly at the
-// screen edge mid-flight. Entering is gated on a "user actually switched" ref
-// so the screen's first render doesn't slide. `exiting` fires on ANY unmount,
-// not just tab swaps — accepted trade-off (Simon wants the push): on a screen
-// pop the ghost plays inside the departing screen (invisible); the rare
-// fatal/lock swaps get a stray slide-out that reads as content leaving.
-// ReduceMotion.System: the OS accessibility setting collapses the slide to
-// an instant swap (codex — no reduced-motion gate existed in the app).
-export const swapIn = (tab: SessionTab) => (tab === 'compare' ? SlideInRight : SlideInLeft).duration(motion.dur3).reduceMotion(ReduceMotion.System);
-export const swapOut = (tab: SessionTab) => (tab === 'compare' ? SlideOutRight : SlideOutLeft).duration(motion.dur3).reduceMotion(ReduceMotion.System);
 
 // ── Line-up ⇄ Compare tab transition (paired-slot model, cover-hero layout) ──
 // The cover-hero layout replaced Reanimated layout entering/exiting on a
@@ -153,64 +142,165 @@ export const swapOut = (tab: SessionTab) => (tab === 'compare' ? SlideOutRight :
 //    transition must never tear down or overwrite the current one.
 //  - keyboard is dismissed + both toolbars close their local menus before a move.
 //  - a viewport-width change mid-flight cancels and settles to the destination.
+//
+// BOTH layouts run on it since the swipe (2026-12-03): the cover layout's
+// panes + toolbar slots, and the plain layout's two pane scroll views (which
+// need no certify: their toolbars are native-sticky inside each pane, so a tap
+// moves one frame after the destination mounted). A FINGER drives the same
+// progress (useTabSwipe): `dragBegin` mounts the other pane without a timing,
+// the pan writes `progress` on the UI thread, `dragEnd` times the rest of the
+// way to the destination (commit) or back, then the usual epoch-guarded settle.
+//
+// WARM (device pass 2026-12-03, "not smooth yet"): TAB_WARM_MS after the
+// content is first there (`ready`), or at the first swipe, both layouts keep
+// BOTH panes mounted from then on, Compare's toolbar included (the impression
+// layer's neighbours, the profile pager's). Mounting the other pane in the
+// frames the finger starts moving, and unmounting it as the slide lands, put a
+// whole pane's native views on the UI thread mid-gesture.
 export type TabTransition = {
-  /** The settled/active tab (also the destination while transitioning). */
+  /** The settled/active tab (also the destination while transitioning; during
+   *  a finger drag the tab it started on until the release commits). */
   tab: SessionTab;
+  /** The tab the strip draws active: `tab`, or during a drag the side the
+   *  finger is past halfway toward (presentation only). */
+  labelTab: SessionTab;
   /** Non-null while a swap is armed OR running (both panes mounted). */
   active: { from: SessionTab; to: SessionTab } | null;
-  /** 0 = Line-up, 1 = Compare. Driven by withTiming during a transition. */
+  /** 0 = Line-up, 1 = Compare. Driven by withTiming during a transition, by
+   *  the finger during a drag. */
   progress: SharedValue<number>;
+  /** UI-thread mirror of `active !== null`: a swipe can't start over a move. */
+  busy: SharedValue<boolean>;
   /** Monotonic transition generation — guards stale callbacks + measurements. */
   epoch: number;
-  /** True once the user has actually switched (gates the first-mount no-anim). */
-  everSwapped: boolean;
+  /** Both panes stay mounted from now on (TAB_WARM_MS after the content is first there, or a swipe). */
+  warm: boolean;
+  /** The finger's claim on `progress`: the running pan's id, 0 = none. Decided on the UI thread. */
+  dragOwner: SharedValue<number>;
+  /** The last run id handed out, shared by every swipe area (the panes, a cover moment's toolbars), so ids never repeat across them. */
+  dragSeq: SharedValue<number>;
+  /** False while the cover layout's panes aren't both measured: the swipe waits (CoverHeroLineup). */
+  paneReady: SharedValue<boolean>;
+  /** Claims the screen for the impression layer (no swipe or tap move starts); false = a move is in flight. */
+  holdForLayer: () => boolean;
+  /** That claim, for the swipe's UI-thread checks. */
+  layerHeld: SharedValue<boolean>;
+  releaseHold: () => void;
+  /** The swipe was switched off: a drag still holding its claim gives it back. */
+  abandonDrag: () => void;
   select: (t: SessionTab) => void;
   /** The child calls this when a slot's anchor is measured for `epoch`; when the
    *  measured slot is the pending DESTINATION, the FIRST such call starts
    *  withTiming (mount+measure before motion — the destination never animates
    *  from unmeasured geometry). */
   certifyReady: (slot: SessionTab, epoch: number) => void;
+  dragBegin: (id: number, to: SessionTab) => void;
+  dragPast: (id: number, past: boolean) => void;
+  /** The finger let go; its release spring already runs on the UI thread. */
+  dragEnd: (id: number, commit: boolean) => void;
+  /** That spring finished. */
+  dragLanded: (id: number) => void;
 };
-export function useTabTransition(windowW: number, paired: boolean): TabTransition {
-  const [tab, setTab] = useState<SessionTab>('lineup');
-  // `active` is set while a swap is armed (measuring) or running. `running`
-  // flips true once withTiming has actually started for the current epoch.
-  const [active, setActive] = useState<{ from: SessionTab; to: SessionTab } | null>(null);
+const TAB_WARM_MS = 450;
+export function useTabTransition(windowW: number, paired: boolean, ready = true, panePresent = true): TabTransition {
+  // `tab` / `active` with synchronous JS mirrors: the native callbacks (a pan's
+  // begin / end / landing, a tap) can arrive back to back before React
+  // commits, and must see each other's decisions, not the last render's.
+  const [tab, setTabState] = useState<SessionTab>('lineup');
+  // `active` is set while a swap is armed (measuring) or running.
+  const [active, setActiveState] = useState<{ from: SessionTab; to: SessionTab } | null>(null);
+  const tabRef = useRef<SessionTab>('lineup');
+  const moveRef = useRef<{ from: SessionTab; to: SessionTab } | null>(null);
+  const setTab = useCallback((next: SessionTab) => { tabRef.current = next; setTabState(next); }, []);
+  const setActive = useCallback((next: { from: SessionTab; to: SessionTab } | null) => { moveRef.current = next; setActiveState(next); }, []);
   const [epoch, setEpoch] = useState(0);
-  const everSwapped = useRef(false);
   const progress = useSharedValue(0);
+  // Who may move `progress` is decided on the UI thread (Codex 2026-12-03): a
+  // pan claims `dragOwner` there before its first write and keeps it until JS
+  // has recorded its release; a tap or the impression layer claims there too.
+  // 🔒 Every write this hook makes from JS goes through `runOnUISync`: a sync
+  // call runs ahead of queued async writes, so mixing the two reorders them
+  // (a queued timing could restart after a settle). `busy` is set by a claim
+  // and cleared only by `settle` (an effect on `active` missed a begin + end +
+  // settle batched into one commit: null → null).
+  const busy = useSharedValue(false);
+  const dragOwner = useSharedValue(0);
+  const dragSeq = useSharedValue(0);
+  const held = useSharedValue(false);
+  const paneReady = useSharedValue(false);
+  const [dragLabel, setDragLabel] = useState<SessionTab | null>(null);
+  const [warm, setWarm] = useState(false);
+  // Counted from the first content (`ready`), not the hook's mount: a cold open
+  // whose poll takes longer would otherwise mount both panes in the commit
+  // that first paints the moment.
+  useEffect(() => {
+    if (!ready || warm) return;
+    const t = setTimeout(() => setWarm(true), TAB_WARM_MS);
+    return () => clearTimeout(t);
+  }, [ready, warm]);
+  const dragRef = useRef<{ id: number; from: SessionTab; to: SessionTab; epoch: number } | null>(null);
+  const landingRef = useRef<{ id: number; epoch: number; to: SessionTab } | null>(null);
   const epochRef = useRef(0);
   const runningEpochRef = useRef(-1); // the epoch withTiming has been kicked for
-  const pendingRef = useRef<{ to: SessionTab; epoch: number } | null>(null);
-  const settle = useCallback((to: SessionTab) => {
-    // Structural settle: land progress on the semantic endpoint, mount only the
-    // active slot again (active=null). The offscreen slot unmounts with `active`.
-    progress.value = to === 'compare' ? 1 : 0;
+  // A cover tap waiting to measure its destination; `fromProgress` = where
+  // `progress` is parked meanwhile.
+  const pendingRef = useRef<{ to: SessionTab; epoch: number; fromProgress: number } | null>(null);
+  const settleJS = useCallback((to: SessionTab) => {
     pendingRef.current = null;
+    dragRef.current = null;
+    landingRef.current = null;
+    setDragLabel(null);
+    setTab(to);
     setActive(null);
-  }, [progress]);
+  }, [setTab, setActive]);
+  // Structural settle: land progress on the semantic endpoint and end the move
+  // (active=null), every claim released. Before the warm-up the offscreen slot
+  // unmounts with `active`; once warm both stay mounted.
+  const settle = useCallback((to: SessionTab) => {
+    settleJS(to);
+    runOnUISync((target: number) => {
+      'worklet';
+      progress.value = target;
+      dragOwner.value = 0;
+      busy.value = false;
+    }, to === 'compare' ? 1 : 0);
+  }, [settleJS, progress, dragOwner, busy]);
   const settleIfCurrent = useCallback((cbEpoch: number, cbTo: SessionTab) => {
     if (cbEpoch !== epochRef.current) return; // a newer transition superseded us
     settle(cbTo);
   }, [settle]);
+  // A tap runs the whole width on the house slide (a finger's release is the
+  // swipe's own spring, started on the UI thread: useTabSwipe).
   const startTiming = useCallback((to: SessionTab, forEpoch: number) => {
+    if (forEpoch !== epochRef.current) return;
     runningEpochRef.current = forEpoch;
-    const target = to === 'compare' ? 1 : 0;
-    progress.value = withTiming(
-      target,
-      { duration: motion.dur3, reduceMotion: ReduceMotion.System },
-      (finished) => {
+    runOnUISync((target: number, run: number, dest: SessionTab) => {
+      'worklet';
+      progress.value = withTiming(target, { duration: motion.dur3, reduceMotion: ReduceMotion.System }, (finished) => {
         'worklet';
         if (!finished) return; // cancelled by a reversal — that reversal owns the next settle
-        runOnJS(settleIfCurrent)(forEpoch, to);
-      },
-    );
+        runOnJS(settleIfCurrent)(run, dest);
+      });
+    }, to === 'compare' ? 1 : 0, forEpoch, to);
   }, [progress, settleIfCurrent]);
   const select = useCallback((to: SessionTab) => {
-    if (to === tab && !active) return;
-    everSwapped.current = true;
+    const active = moveRef.current;
+    const from = active ? active.to : tabRef.current; // reversal: the current destination becomes the new source
+    // No panes to move (a lock, a fatal view, still loading), a finger owns the
+    // move, or already going there (a second press on the tab sliding in: it
+    // keeps its own certify or slide, never a jump; Codex 2026-12-03).
+    if (!panePresent || dragRef.current || to === from) return;
+    // Claimed on the UI thread, where the swipe decides, in one step: a finger
+    // already on it wins; from here on no swipe can start into this move.
+    const fromProgress = runOnUISync(() => {
+      'worklet';
+      if (dragOwner.value !== 0 || held.value) return null;
+      busy.value = true;
+      return progress.value;
+    });
+    if (fromProgress === null) return;
+    landingRef.current = null;
     Keyboard.dismiss(); // a focused search field must not survive the move
-    const from = active ? active.to : tab; // reversal: the current destination becomes the new source
     const nextEpoch = epochRef.current + 1;
     const wasRunning = runningEpochRef.current === epochRef.current && !!active;
     epochRef.current = nextEpoch;
@@ -218,41 +308,258 @@ export function useTabTransition(windowW: number, paired: boolean): TabTransitio
     // Menus are suppressed at RENDER time by `active !== null` (set below) — no
     // signal needed; the menu is force-unmounted in the same arm commit.
     setTab(to);
-    if (from === to) { settle(to); return; } // reversal back to where we already sit → snap settled
-    // Plain (no-cover) layout: it owns the swap with its own native-sticky +
-    // layout animations and never certifies. Settle the machine immediately so
-    // `active` doesn't stick non-null forever (the paired-slot geometry is unused
-    // there anyway). `paired` is read from props via the callback deps — no
-    // render-written ref (codex R4.P2).
-    if (!paired) { settle(to); return; }
     // Reversal WHILE running: the destination is already mounted + measured, so
     // start immediately from the current progress (no re-arming, no measure wait).
     if (wasRunning) {
       pendingRef.current = null;
-      startTiming(to, nextEpoch);
       setActive({ from, to });
+      startTiming(to, nextEpoch);
+      return;
+    }
+    // Plain (no-cover) layout: nothing to certify (its toolbars are native-sticky
+    // inside each pane). Mount both, move one frame later so the destination is
+    // drawn before it slides in. `paired` is read from props via the callback
+    // deps — no render-written ref (codex R4.P2).
+    if (!paired) {
+      pendingRef.current = null;
+      setActive({ from, to });
+      requestAnimationFrame(() => startTiming(to, nextEpoch));
       return;
     }
     // Cold/first arm: mount both, DEFER withTiming until certifyReady confirms the
     // destination measured for this epoch (mount → close menus → measure → move).
-    pendingRef.current = { to, epoch: nextEpoch };
+    pendingRef.current = { to, epoch: nextEpoch, fromProgress };
     setActive({ from, to });
-  }, [tab, active, paired, settle, startTiming]);
+  }, [panePresent, paired, startTiming, setTab, setActive, busy, dragOwner, held, progress]);
+  // A drag JS doesn't take, or one whose area went away: take back ITS claim
+  // (only while it still holds it, so no other run is touched). Its own move
+  // (or none) ends where the tabs say; another move (a tap's, unreachable while
+  // the UI thread arbitrates) is left running: back at its source while it
+  // waits to measure, else its slide restarts from where the drag left it.
+  const restoreAfterDrag = useCallback((id: number) => {
+    const move = moveRef.current;
+    const other = move !== null && dragRef.current?.id !== id;
+    const rest = !other ? (tabRef.current === 'compare' ? 1 : 0) : pendingRef.current?.fromProgress ?? null;
+    const revoked = runOnUISync((owner: number, place: boolean, target: number, idle: boolean) => {
+      'worklet';
+      if (dragOwner.value !== owner) return false;
+      dragOwner.value = 0;
+      if (place) progress.value = target;
+      if (idle) busy.value = false;
+      return true;
+    }, id, rest !== null, rest ?? 0, !other);
+    if (!revoked) return;
+    if (other) {
+      if (rest === null) startTiming(move.to, epochRef.current);
+      return;
+    }
+    epochRef.current += 1;
+    setEpoch(epochRef.current);
+    settleJS(tabRef.current);
+  }, [settleJS, startTiming, progress, dragOwner, busy]);
+  // A finger's move: both panes mounted, no timing, no certify (the toolbar
+  // slot stays hidden until measured, as on a tap). The pan claimed it on the
+  // UI thread already; JS records it (if the claim is still its own).
+  const dragBegin = useCallback((id: number, to: SessionTab) => {
+    if (!runOnUISync((owner: number) => {
+      'worklet';
+      return dragOwner.value === owner;
+    }, id)) return;
+    const from = tabRef.current;
+    if (moveRef.current || dragRef.current || to === from) { restoreAfterDrag(id); return; }
+    setWarm(true); // a swipe before the warm-up: both stay mounted from now on
+    Keyboard.dismiss();
+    const nextEpoch = epochRef.current + 1;
+    epochRef.current = nextEpoch;
+    setEpoch(nextEpoch);
+    pendingRef.current = null;
+    landingRef.current = null;
+    dragRef.current = { id, from, to, epoch: nextEpoch };
+    setActive({ from, to });
+  }, [dragOwner, restoreAfterDrag, setActive]);
+  const dragPast = useCallback((id: number, past: boolean) => {
+    const d = dragRef.current;
+    if (d?.id === id) setDragLabel(past ? d.to : d.from);
+  }, []);
+  // The release: its spring already runs on the UI thread (no JS round trip
+  // before the slide carries on); JS records where it is going, then lets go
+  // of the claim. `active` names it like any running move, so a tap after
+  // this reverses it.
+  const dragEnd = useCallback((id: number, commit: boolean) => {
+    const d = dragRef.current;
+    if (!d || d.id !== id || d.epoch !== epochRef.current) { restoreAfterDrag(id); return; }
+    dragRef.current = null;
+    setDragLabel(null);
+    const to = commit ? d.to : d.from;
+    runningEpochRef.current = d.epoch;
+    landingRef.current = { id, epoch: d.epoch, to };
+    setTab(to); // the source again on a cancel
+    setActive(commit ? { from: d.from, to: d.to } : { from: d.to, to: d.from });
+    runOnUISync((owner: number) => {
+      'worklet';
+      if (dragOwner.value === owner) dragOwner.value = 0;
+    }, id);
+  }, [restoreAfterDrag, setTab, setActive, dragOwner]);
+  const dragLanded = useCallback((id: number) => {
+    const l = landingRef.current;
+    if (!l || l.id !== id) return; // a tap reversed it (its own settle follows)
+    landingRef.current = null;
+    settleIfCurrent(l.epoch, l.to);
+  }, [settleIfCurrent]);
+  // The swipe was switched off (a lock took its area away, editing, the
+  // layer): a drag still holding its claim gives it back and the panes rest.
+  const abandonDrag = useCallback(() => {
+    const id = runOnUISync(() => {
+      'worklet';
+      return dragOwner.value;
+    });
+    if (id !== 0) restoreAfterDrag(id);
+  }, [dragOwner, restoreAfterDrag]);
+  // The impression layer opens only when no move is in flight, and no swipe
+  // or tap move starts until it has gone (its own gate takes over once open).
+  const holdForLayer = useCallback(() => runOnUISync(() => {
+    'worklet';
+    if (busy.value || dragOwner.value !== 0) return false;
+    held.value = true;
+    return true;
+  }), [busy, dragOwner, held]);
+  const releaseHold = useCallback(() => {
+    runOnUISync(() => {
+      'worklet';
+      held.value = false;
+    });
+  }, [held]);
   const certifyReady = useCallback((slot: SessionTab, readyEpoch: number) => {
     const p = pendingRef.current;
     if (!p || p.epoch !== readyEpoch || p.to !== slot) return; // not the pending destination
     pendingRef.current = null;
     startTiming(p.to, p.epoch);
   }, [startTiming]);
-  // A viewport-width change invalidates every ±width offset in flight → settle
-  // immediately to the destination (no partial re-interpolation).
-  const lastW = useRef(windowW);
-  useEffect(() => {
-    if (windowW === lastW.current) return;
-    lastW.current = windowW;
-    if (active) settle(active.to);
-  }, [windowW, active, settle]);
-  return { tab, active, progress, epoch, everSwapped: everSwapped.current, select, certifyReady };
+  // A viewport-width change invalidates every ±width offset in flight; a
+  // change of layout (the cover photo added or removed) or the panes going
+  // away (a lock, a fatal view) a move waiting for a measurement that will
+  // never come, or a drag on an area that is gone → a new epoch, and
+  // everything rests where the tabs say (Codex 2026-12-03).
+  const lastLayout = useRef({ windowW, paired, panePresent });
+  useLayoutEffect(() => {
+    const last = lastLayout.current;
+    if (last.windowW === windowW && last.paired === paired && last.panePresent === panePresent) return;
+    lastLayout.current = { windowW, paired, panePresent };
+    epochRef.current += 1;
+    setEpoch(epochRef.current);
+    settle(tabRef.current);
+  }, [windowW, paired, panePresent, settle]);
+  return { tab, labelTab: dragLabel ?? tab, active, progress, busy, epoch, warm, dragOwner, dragSeq, paneReady, holdForLayer, layerHeld: held, releaseHold, abandonDrag, select, certifyReady, dragBegin, dragPast, dragEnd, dragLanded };
+}
+
+// The finger swipe between Line-up and Compare (ruled 2026-12-03): a pan on
+// the pane area (never the photo or the tabs) moves the same `progress` a tab
+// tap's timing moves, so only the content under the tabs slides. It goes only
+// toward the other tab (Line-up: left, Compare: right), activates after
+// TAB_SWIPE_ACTIVATE sideways and fails on TAB_SWIPE_FAIL_Y vertical first (the
+// list scrolls), never starts within TAB_SWIPE_EDGE_GUARD of the left edge (the
+// back swipe), nor while a move runs or with a second finger. Past
+// PAGE_COMMIT_FRACTION of the width or a flick finishes the move
+// (`releaseTarget`, the impression layer's rule); anything else returns. A row
+// lifted for reordering (its pan, activated after the hold) cancels this one.
+// One hook call per swipe AREA (RNGH: "Using the same gesture instance across
+// multiple GestureDetectors is not possible"; a shared one swiped on one
+// toolbar only): the panes, and on a cover moment each toolbar overlay, which
+// sit outside the
+// pane area (ruled 2026-12-04: a swipe on the toolbar row switches tabs there
+// too, as the plain layout's in-pane toolbar always did). The areas share the
+// claim (`dragOwner`) and the run ids (`dragSeq`); each keeps its own run.
+// The JS callbacks go through refs so the gesture object stays the same during
+// a drag (a changed `enabled` would cancel it: keep it off the drag's state).
+// The app's drag-vs-scroll intent numbers (ScoreInput, the native-first
+// input ruling): sideways before UIScrollView's own ~10 pt start, so a
+// slightly diagonal swipe isn't taken by the list.
+const TAB_SWIPE_ACTIVATE = 6;
+const TAB_SWIPE_FAIL_Y = 8;
+const TAB_SWIPE_EDGE_GUARD = 24;
+// The builder API's pan (GH 3's own `PanGesture` names the hook API's type).
+export type TabSwipeGesture = ReturnType<typeof Gesture.Pan>;
+export function useTabSwipe(transition: TabTransition, width: number, enabled: boolean, paired: boolean): TabSwipeGesture {
+  const { progress, busy, dragOwner, dragSeq: seq, paneReady, layerHeld } = transition;
+  const toCompare = transition.tab === 'lineup';
+  const latest = useRef(transition);
+  useLayoutEffect(() => { latest.current = transition; }, [transition]);
+  // Switched off mid-drag (a lock takes the area away in the same commit, so
+  // the gesture's own end never comes): give the claim back.
+  useEffect(() => { if (!enabled) latest.current.abandonDrag(); }, [enabled]);
+  const begin = useCallback((id: number, to: SessionTab) => latest.current.dragBegin(id, to), []);
+  const past = useCallback((id: number, p: boolean) => latest.current.dragPast(id, p), []);
+  const end = useCallback((id: number, commit: boolean) => latest.current.dragEnd(id, commit), []);
+  const landed = useCallback((id: number) => latest.current.dragLanded(id), []);
+  const owns = useSharedValue(0);
+  const over = useSharedValue(false);
+  return useMemo(() => {
+    const from = toCompare ? 0 : 1;
+    // Let go: the house RELEASE spring (the impression pager's / close's)
+    // starts HERE, on the UI thread, carrying the finger's speed toward the
+    // destination (a speed away from it dropped, like the close's): no JS
+    // round trip between the finger and the slide. JS hears first (`end`, so
+    // it knows the run before the spring can land, and lets go of the claim
+    // once it has recorded it), then `landed`.
+    const release = (commit: boolean, velocity: number) => {
+      'worklet';
+      const id = owns.value;
+      owns.value = 0;
+      if (id === 0 || dragOwner.value !== id) return;
+      runOnJS(end)(id, commit);
+      const target = commit ? 1 - from : from;
+      const toward = target > progress.value ? Math.max(0, velocity) : Math.min(0, velocity);
+      progress.value = withSpring(target, { ...springs.release, velocity: toward, reduceMotion: ReduceMotion.System }, (finished) => {
+        'worklet';
+        if (finished) runOnJS(landed)(id);
+      });
+    };
+    return Gesture.Pan()
+      .enabled(enabled)
+      .hitSlop({ left: -TAB_SWIPE_EDGE_GUARD })
+      .activeOffsetX(toCompare ? -TAB_SWIPE_ACTIVATE : TAB_SWIPE_ACTIVATE)
+      .failOffsetX(toCompare ? TAB_SWIPE_ACTIVATE : -TAB_SWIPE_ACTIVATE)
+      .failOffsetY([-TAB_SWIPE_FAIL_Y, TAB_SWIPE_FAIL_Y])
+      .onTouchesDown((e, sm) => {
+        if (busy.value || dragOwner.value !== 0 || layerHeld.value || (paired && !paneReady.value) || e.numberOfTouches > 1) sm.fail();
+      })
+      .onStart(() => {
+        // The claim, on the UI thread before the first write: nothing else in
+        // flight (a tap's move, the layer's hold, another run), the panes at
+        // rest where this gesture starts (a stale gesture object can't drive).
+        if (busy.value || dragOwner.value !== 0 || layerHeld.value || (paired && !paneReady.value) || progress.value !== from) return;
+        const id = seq.value + 1;
+        seq.value = id;
+        owns.value = id;
+        dragOwner.value = id;
+        busy.value = true;
+        over.value = false;
+        runOnJS(begin)(id, toCompare ? 'compare' : 'lineup');
+      })
+      .onUpdate((e) => {
+        const id = owns.value;
+        if (id === 0 || dragOwner.value !== id) return;
+        const p = clamp(from - e.translationX / width, 0, 1);
+        progress.value = p;
+        const beyond = Math.abs(p - from) > 0.5;
+        if (beyond !== over.value) {
+          over.value = beyond;
+          runOnJS(past)(id, beyond);
+        }
+      })
+      .onEnd((e, success) => {
+        // progress = from - translationX / width, so its speed is -velocityX / width
+        release(success && releaseTarget(e.translationX, e.velocityX, width, toCompare ? 1 : -1, true) !== 0, success ? -e.velocityX / width : 0);
+      })
+      .onFinalize(() => {
+        release(false, 0);
+      });
+  }, [enabled, paired, toCompare, width, busy, progress, dragOwner, paneReady, layerHeld, seq, owns, over, begin, past, end, landed]);
+}
+
+// The swipe's detector, or the child alone where a layout has none (the look-in).
+export function TabSwipeArea({ gesture, children }: { gesture?: TabSwipeGesture; children: React.ReactElement }) {
+  return gesture ? <GestureDetector gesture={gesture}>{children}</GestureDetector> : children;
 }
 
 
@@ -294,7 +601,7 @@ export function useTabTransition(windowW: number, paired: boolean): TabTransitio
 // real ScrollView (still a UIScrollView), so the dead-end still applies.
 export function CoverHeroLineup({
   meta, coverUrl, edit, scrollByRef, bottomPad, lock, wines, indexById, luNarrowed, toolbar, reorder, ratings, myIdentityId, canAdd, windowH, windowW, ovc, reveal, transition, onSelectTab, compare, compareRail, noTabs, onCollapsedChange, onPressWine, onAdd,
-  renderRow, empty, lockCard, registerRow, scrollApiRef,
+  renderRow, empty, lockCard, registerRow, scrollApiRef, tabSwipe, toolbarSwipes,
 }: {
   /** Only the name is read (the look-in passes just that). */
   meta: Pick<NonNullable<MetaView>, 'name'>;
@@ -345,6 +652,10 @@ export function CoverHeroLineup({
   /** The impression layer's row handles + this layout's scroll (the moment screen only). */
   registerRow?: RegisterRow;
   scrollApiRef?: React.RefObject<LineupScrollApi | null>;
+  /** The finger swipe between the tabs (useTabSwipe), on the pane region. */
+  tabSwipe?: TabSwipeGesture;
+  /** The same swipe on each toolbar overlay (more useTabSwipe calls: one gesture object per detector, never shared). */
+  toolbarSwipes?: { lineup: TabSwipeGesture; compare: TabSwipeGesture };
 }) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
@@ -360,9 +671,14 @@ export function CoverHeroLineup({
   const rows = useMemo(() => wines ?? [], [wines]);
   const tab = transition.tab;
   const active = transition.active;
-  // Which slots/panes are on screen: the active one always; both mid-transition.
-  const showLineup = !active ? tab === 'lineup' : true;
-  const showCompare = !active ? tab === 'compare' : true;
+  // Which slots/panes are mounted: the active one always; both mid-transition;
+  // both from the moment the transition is warm (a swipe must not mount one,
+  // useTabTransition). A look-in has no tabs: its line-up alone, as before.
+  const keepBoth = transition.warm && !noTabs;
+  // Under a lock neither pane is drawn (the lock card is): never counted as
+  // mounted, so the mount gens see the unlock as the fresh mount it is.
+  const showLineup = !lock && (keepBoth || (!active ? tab === 'lineup' : true));
+  const showCompare = !lock && (keepBoth || (!active ? tab === 'compare' : true));
   // Interaction + a11y gate: ONLY the SETTLED tab's pane/toolbar is touchable and
   // in the a11y tree. While a swap is in flight NEITHER is interactive — a moving
   // (and, under the synchronous-props fast path, shadow-tree-misaligned) control
@@ -461,8 +777,13 @@ export function CoverHeroLineup({
   }, [showLineup, showCompare, lineupGen, compareGen]);
   // Measured heights of each toolbar slot — the inert inline spacer mirrors this
   // so the flow reserves the toolbar's space at its anchor.
-  const [lineupToolbarH, setLineupToolbarH] = useState(0);
-  const [compareToolbarH, setCompareToolbarH] = useState(0);
+  // Stamped with the mount gen they were measured under: after a lock round
+  // trip the spacer still starts at the old height (no collapse), but only the
+  // NEW toolbar's measurement makes the slot ready (Codex 2026-12-03).
+  const [lineupBar, setLineupBar] = useState({ gen: -1, height: 0 });
+  const [compareBar, setCompareBar] = useState({ gen: -1, height: 0 });
+  const lineupToolbarH = lineupBar.height;
+  const compareToolbarH = compareBar.height;
   // Bumped whenever an anchor is (re)measured — lets the readiness effect re-run
   // certification once a late input (toolbar height, parent Y) lands.
   const [measTick, setMeasTick] = useState(0);
@@ -475,9 +796,9 @@ export function CoverHeroLineup({
   const noLineupToolbar = toolbar === null;
   const slotReady = useCallback((slot: SessionTab, gen: number) => {
     if (paneRegionTopRef.current < 0) return false;
-    if (slot === 'lineup') return lineupMeasGenRef.current === gen && (noLineupToolbar || lineupToolbarH > 0);
-    return compareMeasGenRef.current === gen && compareToolbarH > 0;
-  }, [lineupToolbarH, compareToolbarH, noLineupToolbar]);
+    if (slot === 'lineup') return lineupMeasGenRef.current === gen && (noLineupToolbar || (lineupBar.gen === gen && lineupBar.height > 0));
+    return compareMeasGenRef.current === gen && compareBar.gen === gen && compareBar.height > 0;
+  }, [lineupBar, compareBar, noLineupToolbar]);
   // Stamp an anchor from cached parent-Y + spacer-local-Y under the EXPLICIT gen
   // (passed by the caller from its render capture), then certify if the slot is
   // now fully ready. `certify` is false on the re-stamp path (reused cached
@@ -490,7 +811,7 @@ export function CoverHeroLineup({
     else { compareStripTop.value = top; compareStripGen.value = gen; compareMeasGenRef.current = gen; }
     if (certify) {
       if (slotReady(slot, gen)) transition.certifyReady(slot, epoch);
-      else setMeasTick((n) => n + 1); // not ready yet (toolbar height pending) → re-check via effect
+      setMeasTick((n) => n + 1); // re-check via the effects (a toolbar height pending; the swipe's readiness)
     }
   }, [lineupStripTop, compareStripTop, lineupStripGen, compareStripGen, slotReady, transition]);
   // Re-attempt certification once a late readiness input lands (toolbar height or
@@ -500,6 +821,15 @@ export function CoverHeroLineup({
     if (slotReady('lineup', lineupGen)) transition.certifyReady('lineup', renderEpoch);
     if (slotReady('compare', compareGen)) transition.certifyReady('compare', renderEpoch);
   }, [measTick, lineupGen, compareGen, renderEpoch, slotReady, transition]);
+  // The swipe waits until both panes are mounted AND measured (a tap waits on
+  // its own certify): before that Compare's toolbar spacer would grow mid-slide
+  // and push the cards down (Codex 2026-12-03, the first-swipe report). Only
+  // the first ~half second after the content shows, and after an unlock.
+  const paneReady = transition.paneReady;
+  useLayoutEffect(() => {
+    paneReady.value = showLineup && showCompare && slotReady('lineup', lineupGen) && slotReady('compare', compareGen);
+  }, [paneReady, showLineup, showCompare, slotReady, lineupGen, compareGen, measTick]);
+  useLayoutEffect(() => () => { paneReady.value = false; }, [paneReady]);
   // (Mount-continuity is resolved DURING RENDER above — no post-commit effect,
   // so a continuously-mounted source is never briefly hidden by a stale gen, and
   // a fresh destination onLayout can't be clobbered by a later effect. The
@@ -630,7 +960,7 @@ export function CoverHeroLineup({
     <View style={{ backgroundColor: theme.bg, paddingHorizontal: GUTTER, borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl }} pointerEvents={editing ? 'none' : 'auto'}>
       {/* Out of VoiceOver too while editing: activating Compare would unmount the fields. */}
       <View style={dim} {...inertA11y}>
-        <SessionTabs active={tab} onSelect={onSelectTab} />
+        <SessionTabs active={transition.labelTab} onSelect={onSelectTab} progress={transition.progress} />
       </View>
     </View>
   );
@@ -679,7 +1009,9 @@ export function CoverHeroLineup({
           heroMaxScroll.value = Math.max(0, h - heroViewportH.current);
         }}
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={{ paddingBottom: bottomPad }}
+        // flexGrow + the pane region's: a short line-up's empty space below its
+        // rows is still the swipe area (the content never ends above the screen's).
+        contentContainerStyle={{ flexGrow: 1, paddingBottom: bottomPad }}
       >
         {/* .hero-bleed-top: full-bleed photo at content-y 0 (bleeds under the
             status bar via the dead-end + never). Soft top corners while pulled. */}
@@ -777,8 +1109,10 @@ export function CoverHeroLineup({
           // max(source,dest) so a taller source sliding out doesn't shrink the
           // region. Toolbars live in the overlay slots; panes carry only an INERT
           // spacer at the toolbar's anchor to reserve space + report the anchor.
+          <TabSwipeArea gesture={tabSwipe}>
           <View
-            style={{ minHeight: active ? Math.max(lineupPaneH, comparePaneH) : undefined }}
+            collapsable={false}
+            style={{ flexGrow: 1, minHeight: active ? Math.max(lineupPaneH, comparePaneH) : undefined }}
             onLayout={(e) => {
               const y = e.nativeEvent.layout.y;
               if (y === paneRegionTopRef.current) return;
@@ -888,6 +1222,7 @@ export function CoverHeroLineup({
               </Reanimated.View>
             ) : null}
           </View>
+          </TabSwipeArea>
         )}
       </Reanimated.ScrollView>
       </NoTopEdgeFade>
@@ -920,11 +1255,17 @@ export function CoverHeroLineup({
           importantForAccessibility={settledLineup && !editing ? 'auto' : 'no-hide-descendants'}
           onLayout={(e) => {
             lineupToolbarHRef.current = e.nativeEvent.layout.height;
-            setLineupToolbarH(e.nativeEvent.layout.height);
+            setLineupBar({ gen: lineupGen, height: e.nativeEvent.layout.height });
           }}
           style={[lineupStripStyle, { position: 'absolute', left: 0, right: 0, zIndex: 7 }]}
         >
-          {LineupToolbarSlot}
+          {/* The swipe's detector sits INSIDE the overlay: the overlay's
+              pointerEvents flip when a move starts, under the finger, and a pan
+              on a real native view below such a flip keeps running (the
+              impression layer's page wrappers and pull-down). */}
+          <TabSwipeArea gesture={toolbarSwipes?.lineup}>
+            <View collapsable={false}>{LineupToolbarSlot}</View>
+          </TabSwipeArea>
         </Reanimated.View>
       ) : null}
       {CompareToolbarSlot ? (
@@ -932,10 +1273,12 @@ export function CoverHeroLineup({
           pointerEvents={settledCompare && !editing ? 'auto' : 'none'}
           accessibilityElementsHidden={!settledCompare || editing}
           importantForAccessibility={settledCompare && !editing ? 'auto' : 'no-hide-descendants'}
-          onLayout={(e) => setCompareToolbarH(e.nativeEvent.layout.height)}
+          onLayout={(e) => setCompareBar({ gen: compareGen, height: e.nativeEvent.layout.height })}
           style={[compareStripStyle, { position: 'absolute', left: 0, right: 0, zIndex: 7 }]}
         >
-          {CompareToolbarSlot}
+          <TabSwipeArea gesture={toolbarSwipes?.compare}>
+            <View collapsable={false}>{CompareToolbarSlot}</View>
+          </TabSwipeArea>
         </Reanimated.View>
       ) : null}
     </>
@@ -1205,7 +1548,7 @@ export function LineupToolbar({ toolbar }: { toolbar: LuToolbarProps }) {
         <Icon name="sort" size={16} color={sorted ? theme.accent : theme.inkSoft} />
       </Pressable>
       <View style={{ flex: 1 }}>
-        <SheetSearchField value={query} onChangeText={onQuery} placeholder="Search impressions" highlight={deniedShown && searching}
+        <SheetSearchField value={query} onChangeText={onQuery} placeholder="Search impressions" highlight={deniedShown && searching} tapToFocus
           onFocus={() => onSearchFocus?.(measureTopOf(rootRef))} onBlur={onSearchBlur} />
       </View>
       <AnchoredMenu anchor={sortAnchor} onClose={() => setSortAnchor(null)} right={sortMenuRight} minWidth={190}>
