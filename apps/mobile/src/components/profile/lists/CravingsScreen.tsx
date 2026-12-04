@@ -72,7 +72,7 @@ export function CravingsPane({ userId, active: shown }: { userId: string; active
   // Yours always offers the score sort; someone's only once a loaded row shows
   // a score (their scores follow their post visibility).
   const scored = own || rows.some((r) => r.score != null) || sort === 'score';
-  const { pulling, onPullRefresh, refetchInPlace } = useListRefresh(listQ.refetch);
+  const { pulling, onPullRefresh, refetchInPlace } = useListRefresh(listQ.refetch, undefined, shown);
   const tapGuard = useListTapGuard(shown);
   const openPost = useOpenListPost(userId, refetchInPlace, tapGuard);
   const openImpression = useOpenListImpression(userId, refetchInPlace, tapGuard);
@@ -112,6 +112,9 @@ export function CravingsPane({ userId, active: shown }: { userId: string; active
     const rowWidth = windowW - 2 * GUTTER;
     body = (
       <FlatList
+        // A tap on the status bar scrolls to the top only when ONE scroll view
+        // allows it (UIKit): the lists beside it in the pager don't.
+        scrollsToTop={shown}
         removeClippedSubviews={!screenReader}
         data={rows}
         keyExtractor={(r, i) => r.key ?? `p${i}`}
@@ -144,7 +147,7 @@ export function CravingsPane({ userId, active: shown }: { userId: string; active
 
   const menuAnchor: MenuAnchor | null = menuAt ? { top: menuAt.top, bottom: menuAt.bottom } : null;
   return (
-    <View style={{ flex: 1, display: shown ? 'flex' : 'none' }}>
+    <View style={{ flex: 1 }}>
       <View style={{ paddingHorizontal: GUTTER }}>
         <ToolRow query={query} onQuery={setQuery} placeholder="Search cravings">
           <ToolButton icon="sort" label={`Sort, ${sort === 'score' ? 'Highest Rated' : 'Recently Saved'}`} onPress={setMenuAt} />

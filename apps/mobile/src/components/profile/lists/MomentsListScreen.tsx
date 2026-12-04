@@ -99,7 +99,7 @@ export function MomentsPane({ userId, active: shown }: { userId: string; active:
     return (listQ.data?.pages ?? []).flatMap((p) => p.rows).filter((r) => (seen.has(r.key) ? false : (seen.add(r.key), true)));
   }, [listQ.data]);
   const grouped = useMemo(() => groupByMonth(rows, (r) => r.when, (r) => r.key), [rows]);
-  const { pulling, onPullRefresh } = useListRefresh(listQ.refetch, headerQ.refetch);
+  const { pulling, onPullRefresh } = useListRefresh(listQ.refetch, headerQ.refetch, shown);
   const active = momentFilterCount(filters);
   const narrowed = search !== '' || active > 0;
   const otherCount = listQ.data?.pages[0]?.otherCount ?? 0;
@@ -114,6 +114,9 @@ export function MomentsPane({ userId, active: shown }: { userId: string; active:
   } else {
     body = (
       <FlatList
+        // A tap on the status bar scrolls to the top only when ONE scroll view
+        // allows it (UIKit): the lists beside it in the pager don't.
+        scrollsToTop={shown}
         removeClippedSubviews={!screenReader}
         data={grouped}
         keyExtractor={(g) => g.key}
@@ -150,7 +153,7 @@ export function MomentsPane({ userId, active: shown }: { userId: string; active:
   }
 
   return (
-      <View style={{ flex: 1, display: shown ? 'flex' : 'none' }}>
+      <View style={{ flex: 1 }}>
         <View style={{ paddingHorizontal: GUTTER }}>
           <ToolRow query={query} onQuery={setQuery} placeholder="Search moments">
             <ToolButton icon="funnel" label={active > 0 ? `Filter, ${active} active` : 'Filter'} active={active > 0} count={active} onPress={() => setFilterOpen(true)} />

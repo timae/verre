@@ -124,7 +124,7 @@ export function ImpressionsPane({ userId, active: shown }: { userId: string; act
     if (firstCommon !== undefined) setCommonCount(firstCommon);
   }, [firstCommon]);
 
-  const { pulling, onPullRefresh, refetchInPlace } = useListRefresh(listQ.refetch, headerQ.refetch);
+  const { pulling, onPullRefresh, refetchInPlace } = useListRefresh(listQ.refetch, headerQ.refetch, shown);
   const tapGuard = useListTapGuard(shown);
   const openPost = useOpenListPost(userId, refetchInPlace, tapGuard);
   const openImpression = useOpenListImpression(userId, refetchInPlace, tapGuard);
@@ -150,6 +150,9 @@ export function ImpressionsPane({ userId, active: shown }: { userId: string; act
   } else {
     body = (
       <FlatList
+        // A tap on the status bar scrolls to the top only when ONE scroll view
+        // allows it (UIKit): the lists beside it in the pager don't.
+        scrollsToTop={shown}
         removeClippedSubviews={!screenReader}
         data={grouped}
         keyExtractor={(g) => g.key}
@@ -171,7 +174,7 @@ export function ImpressionsPane({ userId, active: shown }: { userId: string; act
   }
 
   return (
-      <View style={{ flex: 1, display: shown ? 'flex' : 'none' }}>
+      <View style={{ flex: 1 }}>
         <View style={{ paddingHorizontal: GUTTER }}>
           <ToolRow query={query} onQuery={setQuery} placeholder="Search impressions">
             <ToolButton icon="funnel" label={active > 0 ? `Filter, ${active} active` : 'Filter'} active={active > 0} count={active} onPress={() => setFilterOpen(true)} />

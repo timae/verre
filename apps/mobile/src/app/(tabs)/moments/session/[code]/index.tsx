@@ -5,7 +5,7 @@ import { StatusBar } from 'expo-status-bar';
 import { Stack, useIsFocused, useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, ScrollView, useWindowDimensions, View, type ViewInstance } from 'react-native';
-import Reanimated, { useAnimatedRef, useAnimatedScrollHandler, useSharedValue } from 'react-native-reanimated';
+import Reanimated, { useAnimatedRef, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
 
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BottomSheetModalProvider } from '@gorhom/bottom-sheet';
@@ -38,7 +38,7 @@ import { useForwardStatusBarStyle } from '@/lib/forwardedStatusBar';
 import { useTheme } from '@/theme';
 
 import { type MeasureTop } from '@/lib/measureTop';
-import { type LineupScrollApi, type LuSort, luSearchHay, type RevealProps, swapIn, swapOut, useTabTransition, CoverHeroLineup, HeroTopBar, type LuToolbarProps, LineupToolbar, OvcAbout, LockCard, EmptyLineup, AddImpressionRow, LuRow, CollapsingAdd, LineupAddButton } from '@/components/moments/LineupParts';
+import { type LineupScrollApi, type LuSort, luSearchHay, type RevealProps, TabSwipeArea, useTabSwipe, useTabTransition, CoverHeroLineup, HeroTopBar, type LuToolbarProps, LineupToolbar, OvcAbout, LockCard, EmptyLineup, AddImpressionRow, LuRow, CollapsingAdd, LineupAddButton } from '@/components/moments/LineupParts';
 
 // 02b line-up to the vero-screens pixel spec: .sess-meta line, .ovc about
 // block, .vtabs, .lurow anatomy, .lock-card with countdown cells, .tempty.
@@ -96,10 +96,11 @@ export default function SessionLineup() {
 
   // 02b·10: a moment WITH a cover photo gets the full-bleed collapsing hero
   // (the photo runs under the status bar, no VBar). Computed HERE (before the
-  // transition hook) so it can be passed in synchronously — the paired-slot
-  // two-phase machine is used only by the cover-hero renderer; the plain layout
-  // drives its own swap and must settle immediately (a post-effect `paired`
-  // would mis-treat a first-frame cover tap as plain). Mirrors the spinner gate
+  // transition hook) so it can be passed in synchronously — the cover-hero
+  // renderer runs the two-phase machine (mount, certify the measured
+  // destination, move); the plain layout moves one frame after mounting, with
+  // no certify (a post-effect `paired` would mis-treat a first-frame cover tap
+  // as plain). Mirrors the spinner gate
   // below (data-availability, not `visited`) so a warm-cache re-entry shows the
   // hero immediately rather than flashing the plain layout.
   const hasCover = !!meta?.coverPhotoUrl || !!draftCover;
@@ -112,19 +113,28 @@ export default function SessionLineup() {
   // Line-up | Compare is an IN-SCREEN tab swap (Simon's ruling): everything
   // above the tab strip — bar or cover hero — stays put; only the content
   // below swaps. Switching to Compare exits reveal mode (its Done footer and
-  // per-row pills are line-up furniture). The cover-hero layout drives the
-  // swap through the paired-slot transition (see useTabTransition); the plain
-  // (no-cover) layout keeps its own native-sticky swap and only reads `tab`.
-  const transition = useTabTransition(windowW, heroShown);
+  // per-row pills are line-up furniture). Both layouts slide the panes on the
+  // paired-slot transition (see useTabTransition), by a tab tap or a finger's
+  // swipe on the content (useTabSwipe, 2026-12-03).
+  // Hosts/cohosts are exempt from the hide-lineup gate (the server returns
+  // their wines) — only treat it as locked for non-host viewers whose list
+  // came back empty.
+  const lock = !isHostViewer && wines !== null && wines.length === 0 ? lockState(meta) : null;
+  // Whether the panes are there at all (not the lock, a fatal view or the
+  // first load's spinner): a tap waiting on them ends when they go.
+  const panePresent = !fatal && !lock && !(wines === null && (!visited || state.isPending));
+  const transition = useTabTransition(windowW, heroShown, !!wines, panePresent);
   const tab = transition.tab;
   // No tab switch while the moment is edited in place (the details are
   // Line-up furniture: Compare would unmount their fields mid-edit).
   const selectTab = (t: SessionTab) => {
     if (!editing) transition.select(t);
   };
-  // During a transition BOTH tabs are on screen, so the Compare furniture (its
-  // toolbar) must exist even while `tab` is momentarily line-up on a reversal.
-  const compareMounted = tab === 'compare' || transition.active !== null;
+  // Compare's pane (and so its toolbar) is mounted on Compare, during a move,
+  // and from the moment the transition is warm: a toolbar built only when a
+  // swipe starts was measured mid-slide and pushed the cards down (device pass
+  // 2026-12-03, "the search / filter bar loads a bit too late").
+  const compareMounted = transition.warm || tab === 'compare' || transition.active !== null;
 
   // A toolbar search focused (the line-up's or Compare's, 0.2.0 build 2: the
   // field and its results hid behind the keyboard): the toolbar is scrolled up
@@ -195,9 +205,9 @@ export default function SessionLineup() {
   }, [cmpPeople, cmpHiddenRaw]);
   // The toolbar is useful even on a one-rater roster (sort + search) — it
   // hides only the People button there, so it renders whenever Compare shows.
-  // Provisioned whenever Compare is mounted (which, on the cover-hero layout,
-  // includes an in-flight transition where `tab` may momentarily be line-up —
-  // the paired-slot machine owns when the slot leaves the tree, not `tab`).
+  // Provisioned whenever Compare is mounted (`compareMounted`: also while the
+  // line-up is the tab, so the first swipe finds it measured — the paired-slot
+  // machine owns when the slot leaves the tree, not `tab`).
   const cmpRail = compareMounted ? (
     <CompareToolbar
       people={cmpPeople}
@@ -309,10 +319,6 @@ export default function SessionLineup() {
       () => hideAllWines(code),
     );
 
-  // Hosts/cohosts are exempt from the hide-lineup gate (the server returns
-  // their wines) — only treat it as locked for non-host viewers whose list
-  // came back empty.
-  const lock = !isHostViewer && wines !== null && wines.length === 0 ? lockState(meta) : null;
   // Passive reconnecting strip (this screen polls every 5s and recovers on its
   // own). Covers both !online (device) and isError-with-stale-data (server).
   // Never over a fatal view: the poll has stopped, and a gone moment still
@@ -429,6 +435,10 @@ export default function SessionLineup() {
     // the sequence), or the row no longer openable: this tap is void (Codex
     // review 2026-11-26: never over a fatal view on retained wines).
     if (seq !== openSeq.current || !rowOpenable(wineId)) return;
+    // Never over a moving pane: a tab swipe that started while the row was
+    // measured (its tab is still Line-up) refuses the open; once held, no swipe
+    // or tab move starts until the layer has gone (Codex 2026-12-03).
+    if (!transition.holdForLayer()) return;
     setLayer({ key: seq, wineId, source: frame });
   };
   // Pending opens die with the screen's focus and with a fatal result.
@@ -458,6 +468,10 @@ export default function SessionLineup() {
   // footer replaces the nav), never the moment-edit's unconditional hold: a
   // profile pushed over the layer shows it (§ Person preview).
   const layerOpen = layer !== null;
+  const releaseTabHold = transition.releaseHold;
+  useEffect(() => {
+    if (!layerOpen) releaseTabHold();
+  }, [layerOpen, releaseTabHold]);
   useEffect(() => {
     if (!layerOpen || !lineupFocused) return;
     pushSheet();
@@ -617,6 +631,28 @@ export default function SessionLineup() {
   }, [tab, lock, heroShown, editing, layerOpen, lineupFocused, onSearchBlur]);
   // Everything but the fields dims and goes inert IN PLACE while editing (a
   // tap there shakes the edit bar); never a remount (no wrapper that comes and goes).
+  // The finger swipe between the tabs: not while the moment is edited in place
+  // (a tab switch is refused then), on a locked line-up (no tabs) or under the
+  // impression layer.
+  // Off whenever its area isn't there to finish a drag (a lock, a fatal view):
+  // switching it off gives a running drag's claim back (`abandonDrag`).
+  const swipeOn = !editing && !lock && !fatal && !layerOpen;
+  const tabSwipe = useTabSwipe(transition, windowW, swipeOn, heroShown);
+  // The cover layout's toolbars are overlays outside the pane area: the same
+  // swipe on each (ruled 2026-12-04), one gesture object per detector (RNGH
+  // can't share one between two: the other toolbar's swipe did nothing).
+  const lineupBarSwipe = useTabSwipe(transition, windowW, swipeOn, heroShown);
+  const compareBarSwipe = useTabSwipe(transition, windowW, swipeOn, heroShown);
+  // The plain layout's panes on the transition's progress: both mounted while a
+  // move runs and from the moment the transition is warm (a swipe must not mount
+  // one, useTabTransition); only a settled pane takes touches.
+  const plainSettledOn = (t: SessionTab) => transition.active === null && tab === t;
+  const plainShows = (t: SessionTab) => transition.warm || transition.active !== null || tab === t;
+  // The worklets capture `progress` alone: the transition object is new every
+  // render and would be copied to the UI thread, functions and all.
+  const tabProgress = transition.progress;
+  const plainLineupStyle = useAnimatedStyle(() => ({ transform: [{ translateX: -tabProgress.value * windowW }] }));
+  const plainCompareStyle = useAnimatedStyle(() => ({ transform: [{ translateX: (1 - tabProgress.value) * windowW }] }));
   const inertProps = {
     pointerEvents: editing ? ('none' as const) : ('auto' as const),
     accessibilityElementsHidden: editing,
@@ -803,6 +839,8 @@ export default function SessionLineup() {
           reveal={reveal}
           transition={transition}
           onSelectTab={selectTab}
+          tabSwipe={tabSwipe}
+          toolbarSwipes={{ lineup: lineupBarSwipe, compare: compareBarSwipe }}
           compare={<CompareBody wines={wines} ratings={ratings} meta={meta} locked={!!lock} hidden={cmpHidden} sort={cmpSort} query={cmpQuery} />}
           compareRail={cmpRail}
           onCollapsedChange={setHeroCollapsed}
@@ -819,15 +857,24 @@ export default function SessionLineup() {
       ) : (
         <>
           <View ref={plainTabsRef} collapsable={false} style={[{ paddingHorizontal: GUTTER }, dim]} {...inertProps}>
-            <SessionTabs active={tab} onSelect={selectTab} />
+            <SessionTabs active={transition.labelTab} onSelect={selectTab} progress={transition.progress} />
           </View>
-          {tab === 'compare' ? (
+          <TabSwipeArea gesture={tabSwipe}>
+          <View collapsable={false} style={{ flex: 1 }}>
+          {plainShows('compare') ? (
             // The toolbar is child 0 + stickyHeaderIndices so it pins under
             // the fixed tabs on scroll (the plain layout's native-sticky path
             // — same behaviour the reveal strip has on the line-up).
-            <Reanimated.View key="pane-compare" style={[{ flex: 1 }, dim]} {...inertProps} entering={transition.everSwapped ? swapIn('compare') : undefined} exiting={swapOut('compare')}>
+            <Reanimated.View
+              key="pane-compare"
+              style={[PANE_FILL, plainCompareStyle, dim]}
+              pointerEvents={plainSettledOn('compare') && !editing ? 'auto' : 'none'}
+              accessibilityElementsHidden={!plainSettledOn('compare') || editing}
+              importantForAccessibility={plainSettledOn('compare') && !editing ? 'auto' : 'no-hide-descendants'}
+            >
               <ScrollView
                 style={{ flex: 1 }}
+                scrollsToTop={plainSettledOn('compare')}
                 stickyHeaderIndices={cmpRail ? [0] : undefined}
                 keyboardShouldPersistTaps="handled"
                 keyboardDismissMode="on-drag"
@@ -837,8 +884,15 @@ export default function SessionLineup() {
                 <CompareBody wines={wines} ratings={ratings} meta={meta} locked={!!lock} hidden={cmpHidden} sort={cmpSort} query={cmpQuery} />
               </ScrollView>
             </Reanimated.View>
-          ) : (
-          <Reanimated.View key="pane-lineup" style={{ flex: 1 }} entering={transition.everSwapped ? swapIn('lineup') : undefined} exiting={swapOut('lineup')}>
+          ) : null}
+          {plainShows('lineup') ? (
+          <Reanimated.View
+            key="pane-lineup"
+            style={[PANE_FILL, plainLineupStyle]}
+            pointerEvents={plainSettledOn('lineup') ? 'auto' : 'none'}
+            accessibilityElementsHidden={!plainSettledOn('lineup')}
+            importantForAccessibility={plainSettledOn('lineup') ? 'auto' : 'no-hide-descendants'}
+          >
           {/* The eye-menu toolbar sits right above the rows (the old strip's
               spot, below the ovc) and pins under the fixed tabs on scroll —
               now via ScrollView stickyHeaderIndices (the list left FlatList
@@ -848,6 +902,9 @@ export default function SessionLineup() {
               meta poll — React.Children.toArray skips null). */}
           <Reanimated.ScrollView
             ref={plainRef}
+            // Both panes stay mounted once warm: only the settled one answers
+            // a tap on the status bar (UIKit needs exactly one that allows it).
+            scrollsToTop={plainSettledOn('lineup')}
             onScroll={onPlainScroll}
             style={{ flex: 1 }}
             stickyHeaderIndices={[ovc ? 1 : 0]}
@@ -917,7 +974,9 @@ export default function SessionLineup() {
             </View>
           </Reanimated.ScrollView>
           </Reanimated.View>
-          )}
+          ) : null}
+          </View>
+          </TabSwipeArea>
         </>
       )}
       {/* .hero-topfix — floats over the hero: transparent with glass back+⋯
@@ -965,3 +1024,5 @@ export default function SessionLineup() {
     </BottomSheetModalProvider>
   );
 }
+
+const PANE_FILL = { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 } as const;

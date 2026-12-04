@@ -10,8 +10,7 @@ import { radius, useTheme } from '@/theme';
 // People's "+ Add" (the older copies migrate when next touched).
 export function IconPill({ icon, label, accessibilityLabel, onPress }: { icon: IconName; label: string; accessibilityLabel?: string; onPress: () => void }) {
   const { theme } = useTheme();
-  const phone = usePhoneTokens();
-  const surface = phone.surface('button');
+  const m = useIconPillMetrics();
   return (
     <Pressable
       accessibilityRole="button"
@@ -21,19 +20,33 @@ export function IconPill({ icon, label, accessibilityLabel, onPress }: { icon: I
       style={({ pressed }) => ({
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 6,
-        minHeight: surface.height(phone.size('actionPillHeight')),
-        paddingLeft: phone.lerp(11, 14),
-        paddingRight: phone.lerp(14, 17),
+        gap: m.gap,
+        minHeight: m.minHeight,
+        paddingLeft: m.padLeft,
+        paddingRight: m.padRight,
         borderRadius: radius.pill,
         backgroundColor: theme.accent,
         opacity: pressed ? 0.8 : 1,
       })}
     >
-      <Icon name={icon} size={phone.size('actionIcon')} color={theme.accentInk} />
-      <VText surface="button" style={{ fontFamily: 'InstrumentSans_600SemiBold', ...phone.text('small'), color: theme.accentInk }}>
+      <Icon name={icon} size={m.iconSize} color={theme.accentInk} />
+      <VText surface="button" style={{ ...m.text, color: theme.accentInk }}>
         {label}
       </VText>
     </Pressable>
   );
+}
+
+// The pill's metrics, one definition for IconPill and the pill that morphs
+// between a swipeable screen's tabs (TabActionPill).
+export function useIconPillMetrics() {
+  const phone = usePhoneTokens();
+  return {
+    minHeight: phone.surface('button').height(phone.size('actionPillHeight')),
+    padLeft: phone.lerp(11, 14),
+    padRight: phone.lerp(14, 17),
+    gap: 6,
+    iconSize: phone.size('actionIcon'),
+    text: { fontFamily: 'InstrumentSans_600SemiBold', ...phone.text('small') },
+  };
 }
