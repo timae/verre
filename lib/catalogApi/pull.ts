@@ -18,7 +18,19 @@ import {
 type Tx = Prisma.TransactionClient
 type Query = Map<string, string>
 
-export const PULL_LIMIT = { max: 120, windowSeconds: 60 }
+// The pull limit per key and minute: CATALOG_PULL_LIMIT_PER_MINUTE, read per request. Unset →
+// 300 (contract v1 § 7 said 120; raised at the data side's request, 2026-12-20); 0 → no
+// per-minute limit (the read slots below still bound a pull); a value that is not a whole
+// number keeps 300 (an operator's typo limits rather than releases). Unset and blank are the
+// same (like CATALOG_API_KEYS). The error is a fixed text, never the value (a secret pasted
+// into the wrong variable must not reach the logs, as in auth.ts).
+export const PULL_LIMIT_DEFAULT = 300
+export function pullLimitPerMinute(): { max: number; error: string | null } {
+  const raw = (process.env.CATALOG_PULL_LIMIT_PER_MINUTE ?? '').trim()
+  if (raw === '') return { max: PULL_LIMIT_DEFAULT, error: null }
+  if (!/^(0|[1-9][0-9]{0,6})$/.test(raw)) return { max: PULL_LIMIT_DEFAULT, error: 'expected 0 or a whole number from 1 to 9999999, without leading zeros' }
+  return { max: Number(raw), error: null }
+}
 export const FEED_PAGE_MAX = 1000
 export const ENTITY_PAGE_MAX = 1000
 export const ENTITY_IDS_MAX = 500
@@ -79,9 +91,25 @@ type PullSlots = { reads: number; digest: boolean }
 const SLOTS_KEY = Symbol.for('verre.catalogApi.pullSlots')
 const slots = ((globalThis as unknown as Record<symbol, PullSlots>)[SLOTS_KEY] ??= { reads: 0, digest: false })
 
-// One pull route: auth (pull), the limit (rl:catalog-pull:<keyId>, 120 a minute per key →
-// 429 busy; a Redis error refuses too: a machine key never reads unmetered), the shape
-// (400 malformed), a read slot, the read. An unexpected error is `500 internal`.
+// The per-minute limit (rl:catalog-pull:<keyId> → 429 busy). A 500 ms deadline: the shared
+// Redis client queues commands while it reconnects, and a pull must not wait on it; a timeout
+// or a Redis error is `busy` too (a limited key never reads unmetered). null = admitted.
+async function meterPull(keyId: string, max: number): Promise<NextResponse | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const rl = await Promise.race([
+      checkRateOrThrow(`rl:catalog-pull:${keyId}`, max, 60),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('limiter deadline')), LIMITER_DEADLINE_MS) }),
+    ])
+    return rl.allowed ? null : apiError('busy', { retryAfter: rl.retryAfter })
+  } catch (err) {
+    console.error('catalog pull: the limiter is unavailable, refusing', err)
+    return apiError('busy', { retryAfter: 5 })
+  } finally { clearTimeout(timer) }
+}
+
+// One pull route: auth (pull), the per-minute limit unless it is 0 (no Redis call then), the
+// shape (400 malformed), a read slot, the read. An unexpected error is `500 internal`.
 export async function servePull(
   req: Request, path: string, allowed: readonly string[],
   run: (q: Query, auth: Authenticated) => Promise<NextResponse>,
@@ -90,20 +118,9 @@ export async function servePull(
   try {
     const a = await authenticate(req, ['pull'])
     if (!a.ok) return a.response
-    // A 500 ms deadline: the shared Redis client queues commands while it reconnects, and a
-    // pull must not wait on it (a timeout or an error is `busy`, never an unmetered read).
-    let rl
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      rl = await Promise.race([
-        checkRateOrThrow(`rl:catalog-pull:${a.auth.key.id}`, PULL_LIMIT.max, PULL_LIMIT.windowSeconds),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('limiter deadline')), LIMITER_DEADLINE_MS) }),
-      ])
-    } catch (err) {
-      console.error('catalog pull: the limiter is unavailable, refusing', err)
-      return apiError('busy', { retryAfter: 5 })
-    } finally { clearTimeout(timer) }
-    if (!rl.allowed) return apiError('busy', { retryAfter: rl.retryAfter })
+    const { max } = pullLimitPerMinute()
+    const refused = max > 0 ? await meterPull(a.auth.key.id, max) : null
+    if (refused) return refused
     let q: Query
     try { q = parseQuery(a.auth.target, path, allowed) } catch (e) {
       if (e instanceof QueryShape) return apiError('malformed', { message: `Malformed query: ${e.message}.` })

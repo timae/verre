@@ -4,7 +4,7 @@
 // AsyncLocalStorage, and every request is signed like the data side's sender.
 //   § 1  the read-only snapshot (REPEATABLE READ READ ONLY, a write refused, the path restored)
 //   § 2  the handshake: the values equal appendix A, the fold query and the generation run directly
-//   § 3  auth in front of every pull route; scope; the pull limit (per key, 429 busy)
+//   § 3  auth in front of every pull route; scope; the pull limit (per key, 429 busy; the setting: unset 300, a number, 0 = none)
 //   § 4  the feed: entries, origins, states (null when gone), paging, `next`, `upTo`,
 //        a cursor past the counter, `cursor_expired` at the retention boundary
 //   § 5  entities: ids (found, `missing`, an owned wine is not exported), keyset pages and
@@ -173,13 +173,27 @@ try {
       const i = await call(route, target, { key: 'import' })
       ok(u.status === 401 && u.json.error.code === 'auth_invalid' && i.status === 403 && i.json.error.code === 'key_scope', `${route}: unsigned → 401 auth_invalid, an import key → 403 key_scope`)
     }
+    // CATALOG_PULL_LIMIT_PER_MINUTE: unset → 300, a number → that, 0 → none (read per request).
+    const burst = async (n: number) => {
+      let last: Res | null = null, served = 0
+      for (let i = 0; i < n; i++) { last = await call('purged', '/api/catalog/v1/purged?after=999999999'); if (last.status === 200) served++ }
+      return { served, last: last! }
+    }
+    delete process.env.CATALOG_PULL_LIMIT_PER_MINUTE
     await resetLimits()
-    let last: Res | null = null
-    let served = 0
-    for (let i = 0; i < 121; i++) { last = await call('purged', '/api/catalog/v1/purged?after=999999999'); if (last.status === 200) served++ }
-    ok(served === 120 && last!.status === 429 && last!.json.error.code === 'busy' && Number(last!.headers.get('retry-after')) >= 1,
-      `120 pulls a minute per key, the 121st → 429 busy + Retry-After (${served}, ${last!.headers.get('retry-after')})`)
+    const dflt = await burst(301)
+    ok(dflt.served === 300 && dflt.last.status === 429 && dflt.last.json.error.code === 'busy' && Number(dflt.last.headers.get('retry-after')) >= 1,
+      `unset: 300 pulls a minute per key, the 301st → 429 busy + Retry-After (${dflt.served}, ${dflt.last.headers.get('retry-after')})`)
     ok((await call('purged', '/api/catalog/v1/purged?after=999999999', { key: 'pull2' })).status === 200, 'the other pull key keeps its own budget')
+    process.env.CATALOG_PULL_LIMIT_PER_MINUTE = '3'
+    await resetLimits()
+    const three = await burst(4)
+    ok(three.served === 3 && three.last.status === 429 && three.last.json.error.code === 'busy', `set to 3: the 4th pull of the minute → 429 busy (${three.served})`)
+    process.env.CATALOG_PULL_LIMIT_PER_MINUTE = '0'
+    await resetLimits()
+    const none = await burst(310)
+    ok(none.served === 310 && (await scanKeys('rl:catalog-pull:*')).length === 0, `set to 0: no per-minute limit, 310 pulls served, no counter written (${none.served})`)
+    delete process.env.CATALOG_PULL_LIMIT_PER_MINUTE
     const failedAuth = await call('purged', '/api/catalog/v1/purged', { unsigned: true })
     ok(failedAuth.status === 401, 'an unsigned request is answered 401 before the limit (no limiter on auth failures)')
     await resetLimits()
@@ -312,28 +326,34 @@ try {
     // Pull reads share the app's pool: at most 2 at once per instance, one of them a digest
     // (the slots are held here by hand: the reads themselves are too fast to overlap).
     // While an import request is in flight: one pull read at a time, no digest (interpretation 33).
-    {
-      const IB = Symbol.for('verre.catalogApi.importBodies')
-      const G = globalThis as unknown as Record<symbol, { n: number }>
-      G[IB] ??= { n: 0 }
-      G[IB].n++
-      try {
-        const dg = await call('digest', '/api/catalog/v1/digest')
-        const hsr = await call('handshake', '/api/catalog/v1/handshake')
-        ok(dg.status === 429 && dg.json.error.code === 'busy' && hsr.status === 200, 'an import in flight: a digest → 429 busy, a single read still answers', [dg.status, hsr.status])
-      } finally { G[IB].n-- }
+    // The same with the per-minute limit on (the default) and off (0): the slots never depend on it.
+    for (const limit of [undefined, '0']) {
+      if (limit === undefined) delete process.env.CATALOG_PULL_LIMIT_PER_MINUTE; else process.env.CATALOG_PULL_LIMIT_PER_MINUTE = limit
+      const at = `(limit ${limit ?? 'unset'})`
+      {
+        const IB = Symbol.for('verre.catalogApi.importBodies')
+        const G = globalThis as unknown as Record<symbol, { n: number }>
+        G[IB] ??= { n: 0 }
+        G[IB].n++
+        try {
+          const dg = await call('digest', '/api/catalog/v1/digest')
+          const hsr = await call('handshake', '/api/catalog/v1/handshake')
+          ok(dg.status === 429 && dg.json.error.code === 'busy' && hsr.status === 200, `an import in flight: a digest → 429 busy, a single read still answers ${at}`, [dg.status, hsr.status])
+        } finally { G[IB].n-- }
+      }
+      const slots = (globalThis as unknown as Record<symbol, { reads: number; digest: boolean }>)[Symbol.for('verre.catalogApi.pullSlots')]
+      slots.digest = true; slots.reads = 1
+      const second = await call('digest', '/api/catalog/v1/digest')
+      const other = await call('handshake', '/api/catalog/v1/handshake')
+      slots.reads = 2
+      const third = await call('handshake', '/api/catalog/v1/handshake')
+      slots.digest = false; slots.reads = 0
+      ok(second.status === 429 && second.json.error.code === 'busy' && Number(second.headers.get('retry-after')) >= 1, `a digest while one runs → 429 busy + Retry-After ${at}`)
+      ok(other.status === 200, `… while another read still gets the second slot ${at}`)
+      ok(third.status === 429 && third.json.error.code === 'busy', `a third read while two run → 429 busy ${at}`)
+      ok((await call('handshake', '/api/catalog/v1/handshake')).status === 200 && slots.reads === 0 && !slots.digest, `the slots are given back after every read ${at}`)
     }
-    const slots = (globalThis as unknown as Record<symbol, { reads: number; digest: boolean }>)[Symbol.for('verre.catalogApi.pullSlots')]
-    slots.digest = true; slots.reads = 1
-    const second = await call('digest', '/api/catalog/v1/digest')
-    const other = await call('handshake', '/api/catalog/v1/handshake')
-    slots.reads = 2
-    const third = await call('handshake', '/api/catalog/v1/handshake')
-    slots.digest = false; slots.reads = 0
-    ok(second.status === 429 && second.json.error.code === 'busy' && Number(second.headers.get('retry-after')) >= 1, 'a digest while one runs → 429 busy + Retry-After')
-    ok(other.status === 200, '… while another read still gets the second slot')
-    ok(third.status === 429 && third.json.error.code === 'busy', 'a third read while two run → 429 busy')
-    ok((await call('handshake', '/api/catalog/v1/handshake')).status === 200 && slots.reads === 0 && !slots.digest, 'the slots are given back after every read')
+    delete process.env.CATALOG_PULL_LIMIT_PER_MINUTE
   }
 
   // ── § 7 ────────────────────────────────────────────────────────────────────────────

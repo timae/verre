@@ -21,7 +21,8 @@
 //        production build has no fault hook)
 //   § 9  a resync after a forced `pruned_below`: 410 cursor_expired, a fresh fence from the
 //        digest, a partition paged, `purged`, the feed followed from the fence
-//   § 10 the pull limit: 120 a minute per key, then 429 busy with Retry-After, per key
+//   § 10 the pull limit from the setting (CATALOG_PULL_LIMIT_PER_MINUTE=120 here, read by the built
+//        server at run time): 120 a minute per key, then 429 busy with Retry-After, per key
 //
 //   npm run build && DATABASE_URL=<throwaway> REDIS_URL=<throwaway> npx tsx scripts/tests/catalog-import-sender.mts
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -88,7 +89,7 @@ function sign(method: string, host: string, target: string, body: string | Buffe
 
 async function withServer(preload: boolean, run: (port: number) => Promise<void>) {
   const port = await freePort()
-  const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(port), HOSTNAME: '127.0.0.1', NODE_ENV: 'production', CATALOG_API_KEYS: JSON.stringify([KEY, DRY, IMP, PULL2]) }
+  const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(port), HOSTNAME: '127.0.0.1', NODE_ENV: 'production', CATALOG_API_KEYS: JSON.stringify([KEY, DRY, IMP, PULL2]), CATALOG_PULL_LIMIT_PER_MINUTE: '120' }
   delete env.CATALOG_IMPORT_HOLD
   const args = preload ? ['--require', PRELOAD, STANDALONE] : [STANDALONE]
   let server: ChildProcess | null = null
@@ -455,7 +456,7 @@ async function simulatedSender(port: number, H: string) {
       const okN = statuses.filter(s => s === 200).length
       const other = await pull('/api/catalog/v1/handshake')
       ok(okN === 120 && statuses[120] === 429 && Number(retry) >= 1 && other.status === 200,
-        `120 pulls a minute per key, the 121st → 429 busy, Retry-After ${retry}; another key unaffected (${okN}, ${statuses[120]}, ${other.status})`)
+        `the setting at 120: 120 pulls a minute per key, the 121st → 429 busy, Retry-After ${retry}; another key unaffected (${okN}, ${statuses[120]}, ${other.status})`)
     }
   } finally {
     // Cleanup: this run's fixture, journalled purges, under the gate (the slots and the feed stay).

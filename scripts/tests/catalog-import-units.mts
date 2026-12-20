@@ -6,7 +6,7 @@
 //        accepts every vector and refuses every cross-pairing of a signature and a target)
 //   § 3  the verifier's refusals, in their order (lib/catalogApi/auth.ts)
 //   § 4  CATALOG_API_KEYS parsing
-//   § 5  the pull's query parsing
+//   § 5  the pull's query parsing; CATALOG_PULL_LIMIT_PER_MINUTE
 //   § 6  the pull's wire mapping (allow-lists, statuses, numbers, sorted sets)
 //   § 7  the import hold switch
 //   § 8  exact JSON: numbers keep their source text, duplicate keys refused; abv, counts
@@ -23,7 +23,7 @@ import '../../lib-node/raw-target.cjs'
 import { APPENDIX_A_SF1, APPENDIX_B_WD1, FOLD_IDENTITY, splitAppendix } from '../../lib/catalogApi/sql'
 import { BODY_CAP, authenticate, parseApiKeys, type KeyScope } from '../../lib/catalogApi/auth'
 import { canonicalString, sha256Hex, signCanonical } from '../../lib/catalogApi/signing'
-import { QueryShape, countParam, parseQuery } from '../../lib/catalogApi/pull'
+import { PULL_LIMIT_DEFAULT, QueryShape, countParam, parseQuery, pullLimitPerMinute } from '../../lib/catalogApi/pull'
 import { importHoldActive } from '../../lib/catalogApi/handshake'
 import { originWire, producerWire, reportWire, wineWire, wireStatus, yearWire } from '../../lib/catalogApi/wire'
 import { VECTORS_PATH, generateVectors, vectorsText } from '../catalog-signing-vectors.mts'
@@ -262,6 +262,21 @@ console.log('§ 5 query parsing')
   throws(() => countParam(new Map([['n', '0']]), 'n', { min: 1, max: 10, fallback: 1 }), 'below min is refused')
   throws(() => countParam(new Map([['n', '1e3']]), 'n', { min: 0, max: 10000, fallback: 0 }), 'an exponent is refused')
   ok(countParam(new Map(), 'n', { min: 1, max: 10, fallback: 7 }) === 7, 'absent → the fallback')
+  // The per-minute pull limit: unset → 300, 0 → none, a typo keeps 300 (and says so).
+  const limitFor = (v: string | undefined) => {
+    const was = process.env.CATALOG_PULL_LIMIT_PER_MINUTE
+    if (v === undefined) delete process.env.CATALOG_PULL_LIMIT_PER_MINUTE; else process.env.CATALOG_PULL_LIMIT_PER_MINUTE = v
+    try { return pullLimitPerMinute() } finally { if (was === undefined) delete process.env.CATALOG_PULL_LIMIT_PER_MINUTE; else process.env.CATALOG_PULL_LIMIT_PER_MINUTE = was }
+  }
+  ok(PULL_LIMIT_DEFAULT === 300, 'the default pull limit is 300 a minute')
+  for (const [v, max] of [[undefined, 300], ['', 300], ['  ', 300], ['0', 0], [' 0 ', 0], ['1', 1], ['1200', 1200], ['9999999', 9999999]] as const) {
+    const r = limitFor(v)
+    ok(r.max === max && r.error === null, `CATALOG_PULL_LIMIT_PER_MINUTE ${JSON.stringify(v)} → ${max}, no error`)
+  }
+  for (const v of ['-1', '00', '012', '1.5', '1e3', 'off', 'false', '10000000', '120/min']) {
+    const r = limitFor(v)
+    ok(r.max === 300 && r.error !== null && !r.error.includes(v), `CATALOG_PULL_LIMIT_PER_MINUTE ${JSON.stringify(v)} → keeps 300, with an error that never echoes the value`)
+  }
 }
 
 // ── § 6 ──────────────────────────────────────────────────────────────────────────────
