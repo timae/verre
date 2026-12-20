@@ -91,21 +91,28 @@ type PullSlots = { reads: number; digest: boolean }
 const SLOTS_KEY = Symbol.for('verre.catalogApi.pullSlots')
 const slots = ((globalThis as unknown as Record<symbol, PullSlots>)[SLOTS_KEY] ??= { reads: 0, digest: false })
 
+// `work`, or a 'limiter deadline' rejection after `ms`, where a reply that has ARRIVED wins. When
+// the process was stalled (a 1/8 core busy with other pages), the timer and the reply become
+// ready in the same turn and Node runs timers before I/O, so a plain race refused pulls Redis had
+// already answered (prod load test 2026-12-20: 14 of 16 refusals, 0.8 to 1 s late). The timer
+// only schedules the refusal, for after this turn's I/O (setImmediate runs after the poll phase).
+export function beforeDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => setImmediate(() => reject(new Error('limiter deadline'))), ms) })
+  return Promise.race([work, late]).finally(() => clearTimeout(timer))
+}
+
 // The per-minute limit (rl:catalog-pull:<keyId> → 429 busy). A 500 ms deadline: the shared
 // Redis client queues commands while it reconnects, and a pull must not wait on it; a timeout
 // or a Redis error is `busy` too (a limited key never reads unmetered). null = admitted.
 async function meterPull(keyId: string, max: number): Promise<NextResponse | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const rl = await Promise.race([
-      checkRateOrThrow(`rl:catalog-pull:${keyId}`, max, 60),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('limiter deadline')), LIMITER_DEADLINE_MS) }),
-    ])
+    const rl = await beforeDeadline(checkRateOrThrow(`rl:catalog-pull:${keyId}`, max, 60), LIMITER_DEADLINE_MS)
     return rl.allowed ? null : apiError('busy', { retryAfter: rl.retryAfter })
   } catch (err) {
     console.error('catalog pull: the limiter is unavailable, refusing', err)
     return apiError('busy', { retryAfter: 5 })
-  } finally { clearTimeout(timer) }
+  }
 }
 
 // One pull route: auth (pull), the per-minute limit unless it is 0 (no Redis call then), the
