@@ -6,7 +6,7 @@
 //        accepts every vector and refuses every cross-pairing of a signature and a target)
 //   § 3  the verifier's refusals, in their order (lib/catalogApi/auth.ts)
 //   § 4  CATALOG_API_KEYS parsing
-//   § 5  the pull's query parsing; CATALOG_PULL_LIMIT_PER_MINUTE
+//   § 5  the pull's query parsing; CATALOG_PULL_LIMIT_PER_MINUTE; the limiter's deadline
 //   § 6  the pull's wire mapping (allow-lists, statuses, numbers, sorted sets)
 //   § 7  the import hold switch
 //   § 8  exact JSON: numbers keep their source text, duplicate keys refused; abv, counts
@@ -15,6 +15,7 @@
 //        transitions it hands the executor, `truncated`
 //
 //   npx tsx scripts/tests/catalog-import-units.mts
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -23,7 +24,7 @@ import '../../lib-node/raw-target.cjs'
 import { APPENDIX_A_SF1, APPENDIX_B_WD1, FOLD_IDENTITY, splitAppendix } from '../../lib/catalogApi/sql'
 import { BODY_CAP, authenticate, parseApiKeys, type KeyScope } from '../../lib/catalogApi/auth'
 import { canonicalString, sha256Hex, signCanonical } from '../../lib/catalogApi/signing'
-import { PULL_LIMIT_DEFAULT, QueryShape, countParam, parseQuery, pullLimitPerMinute } from '../../lib/catalogApi/pull'
+import { PULL_LIMIT_DEFAULT, QueryShape, beforeDeadline, countParam, parseQuery, pullLimitPerMinute } from '../../lib/catalogApi/pull'
 import { importHoldActive } from '../../lib/catalogApi/handshake'
 import { originWire, producerWire, reportWire, wineWire, wireStatus, yearWire } from '../../lib/catalogApi/wire'
 import { VECTORS_PATH, generateVectors, vectorsText } from '../catalog-signing-vectors.mts'
@@ -277,6 +278,24 @@ console.log('§ 5 query parsing')
     const r = limitFor(v)
     ok(r.max === 300 && r.error !== null && !r.error.includes(v), `CATALOG_PULL_LIMIT_PER_MINUTE ${JSON.stringify(v)} → keeps 300, with an error that never echoes the value`)
   }
+  // The limiter's deadline under a stalled process: a child writes to a pipe after ~10 ms while
+  // this process busy-waits past the deadline, so the reply and the timer are ready in one turn.
+  const stalled = async (race: (p: Promise<string>, ms: number) => Promise<string>) => {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => process.stdout.write("pong"), 10)'], { stdio: ['ignore', 'pipe', 'ignore'] })
+    const reply = new Promise<string>(resolve => child.stdout!.once('data', d => resolve(String(d))))
+    const answer = race(reply, 50).then(v => v, (e: Error) => e.message)
+    const until = Date.now() + 1500
+    while (Date.now() < until) { /* the stall */ }
+    const got = await answer
+    child.kill()
+    return got
+  }
+  const plainRace = (p: Promise<string>, ms: number) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('limiter deadline')), ms))])
+  ok(await stalled(plainRace) === 'limiter deadline', 'control: a plain race refuses a reply that arrived during a stall (the bug the deadline avoids)')
+  ok(await stalled(beforeDeadline) === 'pong', 'beforeDeadline: a reply that arrived during a stall wins over the timer')
+  const t0 = Date.now()
+  const never = await beforeDeadline(new Promise<string>(() => {}), 100).then(() => 'resolved', (e: Error) => e.message)
+  ok(never === 'limiter deadline' && Date.now() - t0 >= 100 && Date.now() - t0 < 1000, `beforeDeadline: no reply → 'limiter deadline' after the deadline (${Date.now() - t0} ms)`)
 }
 
 // ── § 6 ──────────────────────────────────────────────────────────────────────────────
