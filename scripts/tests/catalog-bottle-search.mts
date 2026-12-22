@@ -12,6 +12,8 @@
 // Never against a shared database: it seeds, merges and deletes catalogue rows
 // (all marked: producers by website https://b7.test, raw seeds by an id prefix
 // `b7s`) and runs the rebuild over the whole catalogue.
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { createPrismaClient } from '../lib/prismaClient.mjs'
 import { rebuildCatalogSearch, catalogSearchDrift, readSearchRecipe, CATALOG_SEARCH_LOCK as REBUILD_LOCK } from '../lib/catalogSearchRebuild.mjs'
 import {
@@ -541,7 +543,6 @@ async function main() {
   void rolled
   // The bottle routes' and the check-ins' transaction owners publish too (static
   // pins: each owner calls publishSearchWords after its $transaction).
-  const { readFileSync } = await import('node:fs')
   for (const f of ['lib/sessionMutation.ts', 'app/api/checkins/route.ts', 'app/api/checkins/[id]/route.ts', 'lib/catalogAddFlow.ts']) {
     ok(/publishSearchWords\(/.test(readFileSync(f, 'utf8')), `${f} publishes a mint's words after its COMMIT`)
   }
@@ -656,6 +657,22 @@ async function main() {
   await db.$executeRawUnsafe(`UPDATE wine_products SET status = 'rejected' WHERE id = $1`, lonely)
   const drift3 = await driftOf() as Drift & { staleWordCounts: number }
   ok(drift3.staleWordCounts >= 1 && drift3.differentDocs === 0, `a rejection behind our back: no new different doc, the drift report counts the words it affects (${drift3.staleWordCounts})`)
+  // The nightly job: the command .deploio.yaml runs, from the checkout instead of /migrate.
+  const command = readFileSync('.deploio.yaml', 'utf8').match(/name: "rebuild-catalog-search"\n\s+command: 'sh -c "cd \/migrate && (.+)"'\n/)?.[1]
+  ok(command, 'the nightly rebuild job is in .deploio.yaml')
+  const runJob = () => execFileSync('sh', ['-c', command!], { stdio: 'pipe', timeout: 120_000 })
+  await db.$executeRawUnsafe(`UPDATE wine_products SET name = 'Abendrot Spätlese' WHERE id = $1`, fresh)
+  await db.$transaction(async (tx: Tx) => {
+    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock_shared(hashtext('${CATALOG_SEARCH_LOCK}'))`)
+    let refused = ''
+    try { runJob() } catch (e) { refused = String((e as { stderr?: Buffer }).stderr) }
+    ok(/lock timeout/.test(refused), 'the job fails (non-zero) when an import batch holds the search lock past 5 s')
+  }, { timeout: 60_000 })
+  eq((await driftOf()).differentDocs, 1, '… and a failed job changed nothing')
+  runJob()
+  const drift4 = await driftOf()
+  eq([drift4.missingDocs, drift4.differentDocs, drift4.staleDocs, drift4.staleWordCounts], [0, 0, 0, 0], 'the job repairs the rename and the word counts')
+  eq(ids(await bottles('zwielicht abendrot')), [fresh], '… and the renamed wine is found by its new name')
 
   // ══════════════════════════════════════════════════════════════════════
   console.log('\n§ 7 — paused schedules (the row rule)')
