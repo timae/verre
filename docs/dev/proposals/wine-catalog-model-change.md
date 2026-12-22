@@ -1805,7 +1805,12 @@ Two consequences for whoever makes collaborators readable:
   are one company, so a collaborator link must not be left behind pointing at a tombstone
   — precisely the (a) risk. This much is settled and is not in question below.
 
-  🔒 **BLOCKED: as stated, the rule was "re-point the loser's links onto the survivor,
+  ✅ **SUPERSEDED (contract v1 § 5.2, built 2026-12; noted here 2026-12-22): write-time
+  re-pointing was chosen.** A producer merge re-points every wine link to the survivor in
+  the same transaction, and the RFC's § Merge is corrected to match. The rest of (b) is
+  design history; the two ordering traps at its end still apply.
+
+  🔒 **BLOCKED (history): as stated, the rule was "re-point the loser's links onto the survivor,
   collapsing PK collisions". That contradicts the RFC's merge model and must NOT be
   implemented that way.** Recorded rather than silently reconciled, because the conflict is
   the decision:
@@ -1867,7 +1872,8 @@ Two consequences for whoever makes collaborators readable:
   (`20260725090000_wine_catalog_schema`, § exactly-one-lead) and in the implementation
   plan § *Exactly one lead*.
 
-✅ **The merge fence is CLOSED (catalog-maintenance side, 2026-08-18).** Pointer-only is
+✅ **The merge fence is CLOSED (catalog-maintenance side, 2026-08-18; superseded by contract
+v1, see (b)).** Pointer-only is
 accepted as the app-side constraint: **merge proposals carry identity, never link
 mutations**, and each side then implements that identity according to its own persistence
 requirements. Nothing is open from their side on merges. Two items remain OURS to decide,

@@ -189,7 +189,14 @@ Provisional entries minted here are publicly searchable (RFC ruling 3) — subje
 
 ## Phase 3 — Review queue + merge machinery
 
-Curator-gated, per the phase-1 permission map. Merge is pointer + lifecycle only; chains are kept and resolved transitively with a visited set and depth cap; cycle prevention resolves the full target path and writes the pointer in one transaction under deterministic row locks; every merge/unmerge writes `catalog_audit` in that same transaction. Suggestion policy carries the cross-producer prohibition and the attribute veto. Unmerge restores the loser's captured prior status.
+Curator-gated, per the phase-1 permission map. Merge is pointer + lifecycle, with the children moved explicitly in the same transaction (RFC § Merge, corrected 2026-12-22); chains are kept and resolved transitively with a visited set and depth cap; cycle prevention resolves the full target path and writes the pointer in one transaction under deterministic row locks; every merge/unmerge writes `catalog_audit` in that same transaction. Suggestion policy carries the cross-producer prohibition and the attribute veto. Unmerge restores the loser's captured prior status.
+
+🔒 **Requirements for the staff merge / unmerge tool** (raised by the catalog-maintenance side, 2026-12-22):
+
+- **The import's end checks**: at the end of the transaction a merged-away wine has no live year and no EAN (`loser_has_years` / `loser_has_eans`). The tool goes through the import's planner and write path (`lib/catalogImport/`), never a second copy of the rules: that path also refreshes bottles, saves and search docs and writes the audit rows.
+- **One transaction** moves each year to the survivor or merges it into the same year, and moves the EANs. An unmerge names the years and EANs that go back.
+- **The catalogue gate EXCLUSIVE**, like a delivery, or a lock on the wine's row that adding a year also takes (today it takes none: `prisma/CLAUDE.md` § Hand fixes).
+- **To decide with the tool**: a database check at commit covering SQL by hand. It must also lock the wine's row (two open transactions don't see each other's rows, so a plain check misses that race), and a new trigger on these tables moves the schema fingerprint: a release coordinated with that side.
 
 ## Phase 4 — Integration-schema migration
 
