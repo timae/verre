@@ -49,6 +49,18 @@ scheduledJobs:
     size: micro
     retries: 0
     timeout: 5m0s
+  # Rebuild the catalogue search's word lists (docs/dev/deployment.md § Catalogue
+  # search). The import and the app keep the search docs current; the word counts
+  # behind typo corrections drift on merges and retirements until this runs. The SQL
+  # is the migration's own recipe, printed by the script. Searches are not blocked;
+  # an import batch meanwhile gets `busy` and is resent. Retried: it gives up after
+  # 5 s when a batch holds its lock.
+  - name: "rebuild-catalog-search"
+    command: 'sh -c "cd /migrate && node scripts/print-catalog-search-rebuild.mjs > /tmp/catalog-search-rebuild.sql && node node_modules/prisma/build/index.js db execute --file /tmp/catalog-search-rebuild.sql"'
+    schedule: "45 3 * * *"
+    size: micro
+    retries: 2
+    timeout: 10m0s
   # Refresh the geo IP→country tables into S3 from public RIR data. Weekly
   # (Sunday 04:00) — country allocations barely drift. Best-effort: the script
   # swallows errors and keeps the existing S3 copy. The app downloads the tables

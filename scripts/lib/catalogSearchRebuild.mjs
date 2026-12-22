@@ -1,8 +1,8 @@
 // The catalogue search rebuild (catalogue model change step 7b): the migration's
 // `@recipe:catalog-search-build` block, read from the migration itself so there is
 // ONE spelling of it. The migration runs it at deploy (tables empty);
-// `rebuildCatalogSearch` re-runs it (scripts/rebuild-catalog-search.mts after every
-// catalogue load and on release day, the suites on their fixtures, phase 4's
+// `rebuildCatalogSearch` re-runs it (every night through scripts/print-catalog-search-rebuild.mjs,
+// by hand through scripts/rebuild-catalog-search.mts, the suites on their fixtures, phase 4's
 // import path); `catalogSearchDrift` is the dry run: what a rebuild would change.
 //
 // 🔒 It never TRUNCATEs (ACCESS EXCLUSIVE would queue every search behind it):
