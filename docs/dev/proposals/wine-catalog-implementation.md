@@ -193,9 +193,11 @@ Curator-gated, per the phase-1 permission map. Merge is pointer + lifecycle, wit
 
 🔒 **Requirements for the staff merge / unmerge tool** (raised by the catalog-maintenance side, 2026-12-22):
 
-- **The import's end checks**: at the end of the transaction a merged-away wine has no live year and no EAN (`loser_has_years` / `loser_has_eans`). The tool goes through the import's planner and write path (`lib/catalogImport/`), never a second copy of the rules: that path also refreshes bottles, saves and search docs and writes the audit rows.
-- **One transaction** moves each year to the survivor or merges it into the same year, and moves the EANs. An unmerge names the years and EANs that go back.
-- **The catalogue gate EXCLUSIVE**, like a delivery, or a lock on the wine's row that adding a year also takes (today it takes none: `prisma/CLAUDE.md` § Hand fixes).
+- **The import's end checks**: at the end of the transaction a merged-away wine has no live year and no EAN (`loser_has_years`, `loser_has_eans`), a merged-away producer has no wine links (`loser_has_wines`), and no merged year points at another wine's year (`merge_cross_wine`: unmerging a wine unmerges or re-points its merged years too). The tool reuses the import's planner and write path (`lib/catalogImport/`), never a second copy of these rules: that path also refreshes bottles, saves and search docs and writes the audit rows.
+- **A staff mode in that write path first.** Today it records every change as a delivery (audit actor `import` with a session and batch, journal origin `import`) and confirms a `provisional` entry it updates. A staff merge needs the audit actor `staff`, the journal origin `app` / `staff`, and must not confirm a year it only moves.
+- **The staff-only rules the import does not enforce**: a year merges only into the same year, wines only within the same producer set, and a survivor is never rejected while an entry still points at it (RFC § Lifecycle, § Merge-suggestion policy).
+- **One transaction** moves each year to the survivor or merges it into the same year, and moves the EANs (a producer merge: every wine link). An unmerge names the years, EANs and links that go back.
+- **The catalogue gate EXCLUSIVE**, like a delivery (`prisma/CLAUDE.md` § Hand fixes). A lock on the wine's row alone would cover adding a year, but not the picks and saves in flight.
 - **To decide with the tool**: a database check at commit covering SQL by hand. It must also lock the wine's row (two open transactions don't see each other's rows, so a plain check misses that race), and a new trigger on these tables moves the schema fingerprint: a release coordinated with that side.
 
 ## Phase 4 — Integration-schema migration
