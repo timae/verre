@@ -74,8 +74,9 @@ export async function resolveEffectiveIds(table: MergeTable, ids: string[], db: 
 // producer's (effective) name: stored vs resolved producer counts are a
 // separate contract (§ 8b) and nothing here exposes a count.
 //
-// ⚠️ After a PRODUCT merge the bottle's vintage stays a child of the merged-away
-// product (RFC § Product × vintage merges compose), so (productId, vintageId)
+// ⚠️ After a PRODUCT merge a year MERGED into the survivor's stays a child of the
+// merged-away product, and its bottles keep it (a moved year takes them along:
+// RFC § Product × vintage merges compose), so (productId, vintageId)
 // here is not always a linkable pair: a re-link goes through search, a copied
 // link through `linkableLink`.
 export type CatalogEntry = {
@@ -315,11 +316,10 @@ const LINKABLE = ['provisional', 'confirmed', 'archived']
 // answers the generic denial. 🔒 The statuses a PICK accepts (`LINKABLE`:
 // archived included), so the lookup and a pick never disagree about an id
 // (security review r1: they did for an archived product, which told it).
-// ⚠️ After a PRODUCT merge, a year that exists only under the merged-away
-// product is not listed here (its vintages stay children of the tombstone, RFC
-// § Product × vintage merges compose), so adding it again under the survivor
-// mints a second row of that year: phase 3's merge screens decide whether the
-// lookup should list the tombstones' years too.
+// Only the wine's own years are listed: a PRODUCT merge leaves no live year under
+// the merged-away wine (each moved to the survivor or merged into its same year,
+// RFC § Product × vintage merges compose). One left there by a hand fix would be
+// missing here, and adding it again would mint a second row of that year.
 // A wine's linkable years, each with its OWN alcohol (delivered, else its open
 // reported one: `vintageAbvSql`), and the wine's alcohol (the picker shows the
 // year's read-only, and offers the field on a listed year without one).

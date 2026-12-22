@@ -415,11 +415,11 @@ export async function searchProducts(
   const scope = opts.scope ?? 'add'
   const statuses = statusesFor(scope)
   // 🔒 SCOPE ON THE *EFFECTIVE* PRODUCER, NOT THE STORED ONE. After a producer
-  // merge the products stay children of the loser (nothing re-parents — RFC
-  // § Product × vintage merges compose), so filtering on the stored
-  // `pp.producer_id` returns NOTHING for a caller holding the survivor's id,
-  // and equally nothing for a caller holding the alias's. Both must resolve to
-  // the same effective producer and see the same products.
+  // merge the wine links are re-pointed to the survivor in the same transaction
+  // (RFC § Merge), so filtering on the stored `pp.producer_id` returns NOTHING
+  // for a caller still holding the alias's id (and misses any link left on the
+  // loser). Both ids must resolve to the same effective producer and see the
+  // same products.
   //
   // ⚠️ HOW THIS IS RESOLVED IS A PERFORMANCE DECISION, NOT A STYLE ONE. The
   // first version expressed it as a recursive CTE over the WHOLE producers
