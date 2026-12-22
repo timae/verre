@@ -1,7 +1,9 @@
 #!/usr/bin/env -S npx tsx
-// Catalogue search: the drift report (default) and the rebuild (--apply). Run
-// after EVERY catalogue load (a load writes producers / products behind our back:
-// its new wines are unfindable until this runs) and on release day once the
+// Catalogue search: the drift report (default) and the rebuild (--apply). The
+// rebuild also runs every night (.deploio.yaml `rebuild-catalog-search`), so by
+// hand only when that can't wait: after a load that wrote producers / products
+// behind our writers (its new wines are unfindable until this runs; an API import
+// needs nothing) and on release day once the
 // previous release's instances are gone (they mint without docs). Catalogue
 // model change step 7b; docs/dev/deployment.md § Catalogue search.
 //
@@ -15,7 +17,7 @@
 // truncates and never deletes a word; searches are not blocked (about 10 s on the
 // full catalogue, dev DB 2026-11-21). The dry run takes the same lock and rolls
 // back. Then ANALYZE. A second --apply reports 0 changed docs. ⚠️ Run --apply
-// after every load WHATEVER the report says: a load that only changes statuses
+// after such a load WHATEVER the report says: a load that only changes statuses
 // (an entry rejected) shows up only as `staleWordCounts` (words whose typo
 // eligibility a rebuild would flip), never as a different doc.
 // stdout: one JSON object (counts and ids only, never names). stderr: the target.
